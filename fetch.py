@@ -4,6 +4,7 @@
 import json
 import os
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -870,12 +871,24 @@ def save_token(path, raw):
     token_id, separator, secret = line.partition(":")
     if not separator or not token_id or not secret:
         raise ConfigError("Paste one line, TOKEN_ID:TOKEN, with no spaces.")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(line + "\n", encoding="utf-8")
-    temporary.chmod(0o600)
-    temporary.replace(path)
-    path.chmod(0o600)
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    # Only the dedicated token directory. Never chmod a shared parent such as /tmp.
+    if parent == TOKEN_PATH.parent and not parent.is_symlink():
+        os.chmod(parent, 0o700)
+    # 0600 at open. write_text uses 0666 masked by umask, then a later chmod.
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+    os.chmod(path, 0o600)
 
 
 def main(argv):

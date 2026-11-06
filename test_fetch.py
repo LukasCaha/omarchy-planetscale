@@ -363,9 +363,14 @@ class PresenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "bar-token"
             secret = "id123:super-secret-value"
-            fetch.save_token(path, "  " + secret + "\n")
+            previous = os.umask(0)
+            try:
+                fetch.save_token(path, "  " + secret + "\n")
+            finally:
+                os.umask(previous)
             self.assertEqual(path.read_text(encoding="utf-8"), secret + "\n")
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertFalse(list(path.parent.glob(".bar-token.*")))
             self.assertEqual(fetch.load_token(path), secret)
             with self.assertRaises(fetch.ConfigError):
                 fetch.save_token(path, "not a token")
@@ -379,6 +384,47 @@ class PresenceTests(unittest.TestCase):
                 os.environ.pop("PS_PLUGIN_TOKEN_VALUE", None)
         self.assertNotIn("super-secret-value", raw)
         self.assertTrue(json.loads(raw)["ok"])
+
+    def test_save_token_never_uses_umask_write_and_replaces_a_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            parent.chmod(0o755)
+            outside = parent / "outside"
+            outside.write_text("keep\n", encoding="utf-8")
+            outside.chmod(0o644)
+            path = parent / "bar-token"
+            path.symlink_to(outside)
+            original = Path.write_text
+
+            def refuse_umask_write(target, *args, **kwargs):
+                raise AssertionError(f"write_text would publish {target} under the umask")
+
+            Path.write_text = refuse_umask_write
+            previous = os.umask(0)
+            try:
+                fetch.save_token(path, "id:secret")
+            finally:
+                os.umask(previous)
+                Path.write_text = original
+            self.assertFalse(path.is_symlink())
+            self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
+            self.assertEqual(path.read_text(encoding="utf-8"), "id:secret\n")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o755)
+
+    def test_default_token_directory_is_owner_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory) / "planetscale"
+            original = fetch.TOKEN_PATH
+            fetch.TOKEN_PATH = parent / "bar-token"
+            previous = os.umask(0)
+            try:
+                fetch.save_token(fetch.TOKEN_PATH, "id:secret")
+            finally:
+                os.umask(previous)
+                fetch.TOKEN_PATH = original
+            self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((parent / "bar-token").stat().st_mode), 0o600)
 
     def test_missing_token_asks_for_one(self):
         with tempfile.TemporaryDirectory() as directory:

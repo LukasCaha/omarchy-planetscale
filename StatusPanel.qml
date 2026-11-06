@@ -95,7 +95,13 @@ Panel {
   function safeUrl(url) {
     var text = String(url || "")
     if (text.indexOf("https://") !== 0) return ""
-    if (text.indexOf(" ") >= 0 || text.indexOf("'") >= 0 || text.indexOf("\"") >= 0 || text.indexOf(";") >= 0)
+    for (var i = 0; i < text.length; i++) {
+      var code = text.charCodeAt(i)
+      if (code <= 32 || code === 127) return ""
+    }
+    if (text.indexOf("'") >= 0 || text.indexOf("\"") >= 0 || text.indexOf(";") >= 0)
+      return ""
+    if (text.indexOf("`") >= 0 || text.indexOf("$") >= 0 || text.indexOf("|") >= 0 || text.indexOf("\\") >= 0)
       return ""
     return text
   }
@@ -313,7 +319,8 @@ Panel {
   }
 
   function openDashboard() {
-    if (root.openUrl !== "" && root.bar) root.bar.run("xdg-open '" + root.openUrl + "'")
+    // bar.run goes through bash -lc. html_url comes from the API, so pass argv.
+    if (root.openUrl !== "") Util.execArgv(["xdg-open", root.openUrl])
   }
 
   function switchPanel(direction) {
