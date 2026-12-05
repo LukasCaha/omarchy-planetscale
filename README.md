@@ -4,11 +4,13 @@ PlanetScale status for the [Omarchy](https://omarchy.org) bar. Click the logo, o
 
 ![PlanetScale panel](preview.png)
 
-The panel shows database state, open deploy requests, branch metrics, and query errors. Latency, query rate, CPU, memory, and replica lag are averages over `15m`, `1h`, `6h`, `1d`, or `7d`, so one busy minute does not move the numbers. The same range draws a chart with tabs for latency (p50, p95, p99), queries per second, and CPU with memory. Hover a point to read that sample. The open bucket is left out of both the averages and the lines.
+The panel shows database state, an inline branch switcher, interactive charts (latency `p50`/`p95`/`p99`, queries per second, and CPU/memory) with hover timestamps, a 3-column metrics grid, open deploy requests, and the top error query. Ranges cover `15m`, `1h`, `6h`, `1d`, and `7d` (the maximum supported by PlanetScale's metrics API), excluding the still-open bucket so averages stay steady.
 
-Right-click opens the database in the browser. Middle-click refreshes. In the panel, `r` refreshes, `o` opens the browser, and `Esc` closes it.
+- **Bar**: Left-click toggles the panel, right-click opens the database in your browser, middle-click refreshes.
+- **Panel**: Click any metric card to pin it beside the logo (up to two pins; a third replaces the oldest). Click a branch pill to switch branches, click an open deploy row to open it in your browser, or click the top error query card to copy its SQL to the clipboard.
+- **Keyboard**: `←`/`→` switches chart tabs, `[`/`]` cycles time ranges, `r` refreshes, `o` opens the dashboard, and `Esc` closes the panel.
 
-Click any number in the panel to pin it beside the logo. Click it again to unpin it. Two numbers at most. A third pin replaces the older one. The choice is saved as `barMetrics` in `shell.json`. An older `barMetric` value is still read until you change the pins. The range is saved as `metricPeriod`.
+Pinned metrics (`barMetrics`), selected range (`metricPeriod`), and active branch (`branch`) are saved to your plugin entry in `~/.config/omarchy/shell.json`. Background polling pauses automatically while the session is locked.
 
 ## Install
 
@@ -44,7 +46,15 @@ Set your database on that entry in `~/.config/omarchy/shell.json`:
 
 Create a PlanetScale service token with `read_database`, `read_branch`, and `read_deploy_request`.
 
-Save it as one line, `TOKEN_ID:TOKEN`, in `~/.config/planetscale/bar-token`, then run `chmod 600` on that file. If the file is missing, or PlanetScale refuses it, the panel asks you to paste the token and saves it there with mode 600. The token is not stored in this repository. `PS_PLUGIN_TOKEN_FILE` overrides the path.
+Save it as one line, `TOKEN_ID:TOKEN`, in `~/.config/planetscale/bar-token` with mode `0600`. If the file is missing or rejected by PlanetScale, the panel prompts you to paste the token and writes it atomically with mode `0600` (and mode `0700` on `~/.config/planetscale`). The token is never stored in this repository. `PS_PLUGIN_TOKEN_FILE` overrides the path.
+
+## Dependencies
+
+Uses only tools already shipped with Omarchy (no extra packages or install hooks):
+
+- `python3` (standard library only) for PlanetScale API requests in `fetch.py`
+- `xdg-open` to open the database or a deploy request in your browser
+- `wl-copy` to copy the top error query SQL to the clipboard when clicked
 
 ## Remove
 
@@ -57,6 +67,10 @@ Removing the plugin leaves `~/.config/planetscale/bar-token` in place. Delete th
 ## Development
 
 ```bash
-python3 test_fetch.py
+python3 -m unittest discover -p "test_*.py"
 omarchy plugin validate .
 ```
+
+## License
+
+[MIT](LICENSE)

@@ -124,7 +124,7 @@ Panel {
   function safeUrl(url) {
     var text = String(url || "")
     if (text.indexOf("https://") !== 0) return ""
-    if (text.indexOf(" ") >= 0 || text.indexOf("'") >= 0 || text.indexOf("\"") >= 0 || text.indexOf(";") >= 0)
+    if (/[\s'"`;\x00-\x1f\x7f]/.test(text))
       return ""
     return text
   }
