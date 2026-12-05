@@ -16,6 +16,7 @@ TOKEN_PATH = Path.home() / ".config" / "planetscale" / "bar-token"
 SQL_LIMIT = 80
 DEPLOY_LIMIT = 5
 TOKEN_LIMIT = 400
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 POSTGRES_METRICS = [
     "planetscale_pods_cpu_util_percentages",
@@ -135,10 +136,13 @@ def request(token, path, query=None, body=None):
     req = urllib.request.Request(url, data=data, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=20) as response:
-            raw = response.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise ApiError(0, "Response too large", path)
+            text = raw.decode("utf-8")
+            return json.loads(text) if text else {}
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", "replace")
+        body = exc.read(65536).decode("utf-8", "replace")
         raise ApiError(exc.code, body, path) from None
     except urllib.error.URLError as exc:
         raise ApiError(0, str(exc.reason), path) from None
@@ -406,6 +410,33 @@ def _one_line(text, limit=SQL_LIMIT):
     return compact[: limit - 1] + "…"
 
 
+def deploy_items(deploys):
+    if not deploys.get("ok"):
+        return []
+    items = list((deploys["data"] or {}).get("data") or [])
+    out = []
+    for item in items[:DEPLOY_LIMIT]:
+        number = item.get("number")
+        branch = str(item.get("branch") or "")
+        state = str(item.get("deployment_state") or item.get("state") or "")
+        url = str(item.get("html_url") or "")
+        if not url.startswith("https://"):
+            url = ""
+        tone = "bad" if state in DEPLOY_ERRORS else ("warn" if state in IN_PROGRESS else "ok")
+        label = f"#{number}" if number is not None else "Deploy"
+        if branch:
+            label += f" {branch}"
+        out.append({
+            "number": number,
+            "branch": branch,
+            "state": state,
+            "label": label,
+            "url": url,
+            "tone": tone,
+        })
+    return out
+
+
 def deploy_lines(deploys):
     if not deploys["ok"] and deploys.get("unsupported"):
         return ["Deploys", "Schema deploys are not available for this database"]
@@ -603,6 +634,9 @@ def query_report(insights):
     return {
         "summary": summary,
         "detail": detail,
+        "errorCount": int(worst.get("error_count") or 0),
+        "errorSql": _one_line(worst.get("normalized_sql") or worst.get("fingerprint") or "", 400),
+        "fingerprints": len(rows),
         "row": _number("errors", "queries", "Errors", summary, f"errors {len(rows)}"),
     }
 
@@ -695,6 +729,18 @@ def _downsample(values, limit):
     return reduced
 
 
+def _downsample_stamps(stamps, limit):
+    count = len(stamps)
+    if count <= limit:
+        return [int(s) for s in stamps]
+    reduced = []
+    for index in range(limit):
+        start = int(index * count / limit)
+        end = max(start + 1, int((index + 1) * count / limit))
+        reduced.append(int(stamps[end - 1]))
+    return reduced
+
+
 def _chart(chart_id, label, unit, scale, payload, specs, transform=None, now=None):
     if not payload:
         return None
@@ -709,6 +755,7 @@ def _chart(chart_id, label, unit, scale, payload, specs, transform=None, now=Non
     if not raw:
         return None
     stamps = sorted({stamp for _series_id, _label, points in raw for stamp, _value in points})
+    timestamps = _downsample_stamps(stamps, CHART_POINTS)
     series = []
     for series_id, series_label, points in raw:
         lookup = dict(points)
@@ -725,7 +772,14 @@ def _chart(chart_id, label, unit, scale, payload, specs, transform=None, now=Non
             series.append({"id": series_id, "label": series_label, "points": numbers})
     if not series:
         return None
-    return {"id": chart_id, "label": label, "unit": unit, "scale": scale, "series": series}
+    return {
+        "id": chart_id,
+        "label": label,
+        "unit": unit,
+        "scale": scale,
+        "timestamps": timestamps,
+        "series": series,
+    }
 
 
 def build_charts(query_payload, tablets_payload, now=None):
@@ -778,10 +832,23 @@ def dashboard_url(database, org, name):
     return f"https://app.planetscale.com/{urllib.parse.quote(org)}/{urllib.parse.quote(name)}"
 
 
-def compose(database, deploys, metrics, insights, org, branch, query_metrics=None, period=DEFAULT_PERIOD):
+def branch_names(branches_section, current_branch):
+    names = []
+    if branches_section and branches_section.get("ok"):
+        for item in (branches_section["data"] or {}).get("data") or []:
+            name = str(item.get("name") or "").strip()
+            if name and name not in names:
+                names.append(name)
+    if current_branch and current_branch not in names:
+        names.insert(0, current_branch)
+    return names[:16]
+
+
+def compose(database, deploys, metrics, insights, org, branch, query_metrics=None, period=DEFAULT_PERIOD, branches=None):
     name = str(database.get("name") or "")
     state = state_lines(database)
     deploy = deploy_lines(deploys)
+    structured_deploys = deploy_items(deploys)
     branch_rows = branch_metric_rows(metrics)
     metric = [f"Branch {branch}"] + [f"{row['label']}: {row['value']}" for row in branch_rows]
     query = query_report(insights)
@@ -820,10 +887,15 @@ def compose(database, deploys, metrics, insights, org, branch, query_metrics=Non
         "flags": state[1] if len(state) > 1 else "",
         "schemaRecommendations": schema,
         "branch": branch,
+        "branches": branch_names(branches, branch),
         "deployLines": deploy[1:],
+        "deployItems": structured_deploys,
         "metrics": [{"label": row["label"], "value": row["value"]} for row in branch_rows],
         "querySummary": query["summary"],
         "queryDetail": query["detail"],
+        "queryErrorCount": query.get("errorCount", 0),
+        "queryErrorSql": query.get("errorSql", ""),
+        "queryErrorFingerprints": query.get("fingerprints", 0),
         "insightRows": collective,
         "numbers": numbers,
         "charts": charts,
@@ -847,6 +919,7 @@ def collect(token, org, database, branch, period=DEFAULT_PERIOD):
             needs_token=exc.status in (401, 403),
         )
     branch_path = path + f"/branches/{urllib.parse.quote(branch)}"
+    branches = section(token, path + "/branches", {"per_page": 25})
     deploys = section(token, path + "/deploy-requests", {"state": "open", "per_page": 25})
     metrics = fetch_metrics(token, org, database, branch, period)
     insights = section(
@@ -859,7 +932,7 @@ def collect(token, org, database, branch, period=DEFAULT_PERIOD):
         branch_path + "/metrics",
         {"metrics[]": QUERY_METRIC_NAMES, "period": period},
     )
-    return compose(payload, deploys, metrics, insights, org, branch, query_metrics, period)
+    return compose(payload, deploys, metrics, insights, org, branch, query_metrics, period, branches)
 
 
 def save_token(path, raw):

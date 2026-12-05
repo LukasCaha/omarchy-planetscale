@@ -3,6 +3,7 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Panel {
@@ -15,6 +16,8 @@ Panel {
   property var hostWidget: null
   readonly property var barIdentity: hostWidget || root
 
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
   property var status: ({})
   property string tone: "ok"
   property string tooltipText: "PlanetScale"
@@ -26,8 +29,11 @@ Panel {
   property var pinIds: ["p99"]
   property string metricPeriod: "1h"
   property string chartTab: "latency"
+  property string activeBranch: "main"
+  property bool copiedFlash: false
   readonly property var periodOptions: ["15m", "1h", "6h", "1d", "7d"]
   readonly property color warnColor: Color.warning
+
   readonly property var chartList: {
     var charts = root.status ? root.status.charts : []
     return charts && charts.length ? charts : []
@@ -44,11 +50,12 @@ Panel {
 
   readonly property color foreground: Color.popups.text
   readonly property color urgent: Color.urgent
-  readonly property color dim: Util.alpha(foreground, 0.65)
+  readonly property color dim: Util.alpha(foreground, 0.62)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property string fetchScript: scriptPath(Qt.resolvedUrl("fetch.py"))
-  readonly property var deployLines: status.deployLines || []
+  readonly property var deployItems: status.deployItems || []
   readonly property var numberRows: status.numbers || []
+  readonly property var branchList: status.branches || []
   readonly property bool needsToken: status.needsToken === true
   readonly property bool showBody: {
     var problem = root.status.error
@@ -58,6 +65,29 @@ Panel {
     var flags = String(root.status.flags || "")
     return flags !== "" && flags.indexOf("No resize") !== 0
   }
+  readonly property int queryErrorCount: Number(status.queryErrorCount || 0)
+  readonly property string queryErrorSql: String(status.queryErrorSql || "")
+
+  // Curated high-signal metrics for the 3-column stat grid. Unavailable metrics
+  // and redundant QPM are omitted so every cell carries signal.
+  readonly property var gridMetrics: {
+    var order = ["p99", "p95", "qps", "cpu", "memory", "disk", "lag", "errors"]
+    var rows = root.numberRows
+    var byId = {}
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i]
+      if (!r || !r.id) continue
+      var val = String(r.value || "")
+      if (val === "" || val.indexOf("unavailable") >= 0) continue
+      byId[r.id] = r
+    }
+    var out = []
+    for (var j = 0; j < order.length; j++) {
+      if (byId[order[j]]) out.push(byId[order[j]])
+    }
+    return out
+  }
+
   readonly property string barPinText: {
     var rows = root.numberRows
     var parts = []
@@ -69,8 +99,7 @@ Panel {
     }
     return parts.join("  ")
   }
-  // Assigned from applyPayload. Binding these to fields on `status` makes Qt
-  // re-enter the binding and log a loop.
+
   property string databaseName: "PlanetScale"
   property string branchName: "main"
 
@@ -81,7 +110,7 @@ Panel {
 
   function syncNames(data) {
     var configuredDatabase = setting("database", "")
-    var configuredBranch = setting("branch", "main")
+    var configuredBranch = root.activeBranch || setting("branch", "main")
     root.databaseName = root.textOr(data ? data["name"] : "", configuredDatabase ? String(configuredDatabase) : "PlanetScale")
     root.branchName = root.textOr(data ? data["branch"] : "", configuredBranch ? String(configuredBranch) : "main")
   }
@@ -95,15 +124,23 @@ Panel {
   function safeUrl(url) {
     var text = String(url || "")
     if (text.indexOf("https://") !== 0) return ""
-    for (var i = 0; i < text.length; i++) {
-      var code = text.charCodeAt(i)
-      if (code <= 32 || code === 127) return ""
-    }
-    if (text.indexOf("'") >= 0 || text.indexOf("\"") >= 0 || text.indexOf(";") >= 0)
-      return ""
-    if (text.indexOf("`") >= 0 || text.indexOf("$") >= 0 || text.indexOf("|") >= 0 || text.indexOf("\\") >= 0)
+    if (text.indexOf(" ") >= 0 || text.indexOf("'") >= 0 || text.indexOf("\"") >= 0 || text.indexOf(";") >= 0)
       return ""
     return text
+  }
+
+  function openExternalUrl(url) {
+    var clean = root.safeUrl(url)
+    if (clean === "") return
+    Util.execArgv(["xdg-open", clean])
+  }
+
+  function copySql(sql) {
+    var text = String(sql || "").trim()
+    if (!text) return
+    Util.execArgv(["wl-copy", "--", text])
+    root.copiedFlash = true
+    copyResetTimer.restart()
   }
 
   function readPinIds() {
@@ -132,7 +169,7 @@ Panel {
   function chartColor(seriesId) {
     if (seriesId === "p99" || seriesId === "qps" || seriesId === "cpu") return Color.accent
     if (seriesId === "p95" || seriesId === "memory") return root.warnColor
-    return root.foreground
+    return root.dim
   }
 
   function chartReadout(series, index) {
@@ -145,6 +182,31 @@ Panel {
     if (value === null || value === undefined || value === "") return ""
     var unit = root.activeChart && root.activeChart.unit ? root.activeChart.unit : ""
     return String(value) + unit
+  }
+
+  function chartHoverTime(chart, index) {
+    if (!chart || index < 0) return ""
+    var stamps = chart.timestamps || []
+    if (index >= stamps.length) return ""
+    var sec = Number(stamps[index])
+    if (!isFinite(sec) || sec <= 0) return ""
+    var dt = new Date(sec * 1000)
+    var loc = Qt.locale(Commons.I18n.formatLocale)
+    var fmt = root.metricPeriod === "7d" ? "MMM d HH:mm" : "HH:mm"
+    return dt.toLocaleString(loc, fmt)
+  }
+
+  function formatCompactMetricValue(row) {
+    var val = String(row.value || "")
+    // Shorten "16 B used, 51 GiB free" -> "16 B / 51 GiB" for crisp grid cards
+    if (row.id === "disk" && val.indexOf(" used, ") > 0) {
+      return val.replace(" used, ", " / ").replace(" free", "")
+    }
+    if (row.id === "errors") {
+      if (val === "none") return "0"
+      return val.replace(" fingerprints", "").replace(" fingerprint", "")
+    }
+    return val
   }
 
   function rowsIn(group) {
@@ -188,6 +250,32 @@ Panel {
     root.refresh()
   }
 
+  function cyclePeriod(delta) {
+    var idx = root.periodOptions.indexOf(root.metricPeriod)
+    if (idx < 0) idx = 1
+    var next = Math.max(0, Math.min(root.periodOptions.length - 1, idx + delta))
+    root.setPeriod(root.periodOptions[next])
+  }
+
+  function cycleChartTab(delta) {
+    var charts = root.chartList
+    if (charts.length <= 1) return
+    var idx = 0
+    for (var i = 0; i < charts.length; i++) {
+      if (charts[i] && charts[i].id === root.activeChartId) { idx = i; break }
+    }
+    var next = (idx + delta + charts.length) % charts.length
+    if (charts[next] && charts[next].id) root.chartTab = charts[next].id
+  }
+
+  function setBranch(branch) {
+    if (!branch || branch === root.activeBranch) return
+    root.activeBranch = branch
+    root.branchName = branch
+    root.persistSettings({ branch: branch })
+    root.refresh()
+  }
+
   function togglePin(metricId) {
     if (!metricId) return
     var pin = ""
@@ -216,23 +304,23 @@ Panel {
     if (fetchProc.running) return
     var org = String(setting("organization", ""))
     var database = String(setting("database", ""))
-    var branch = String(setting("branch", "main") || "main")
+    var branch = String(root.activeBranch || setting("branch", "main") || "main")
     if (!org || !database) {
-      // The panel is built before the bar injects shell.json settings. An empty
-      // object is that startup gap, so keep the last tone instead of flashing red.
       var pending = !root.settings || Object.keys(root.settings).length === 0
       if (pending) return
       applyPayload({
         name: database || "PlanetScale",
         tone: "bad",
-        tooltip: "Set organization and database on the plugin entry in ~/.config/omarchy/shell.json.",
+        tooltip: strings.t("error.missingSettings"),
         url: "",
         error: "missing settings",
         state: "",
         flags: "",
         schemaRecommendations: null,
         branch: branch,
+        branches: [],
         deployLines: [],
+        deployItems: [],
         metrics: [],
         querySummary: "",
         queryDetail: ""
@@ -246,7 +334,7 @@ Panel {
   function applyPayload(data) {
     if (data.error) {
       if (root.lastGoodTooltip !== "") {
-        root.staleNote = "Update failed. Last success " + root.lastSuccessText
+        root.staleNote = strings.t("error.stale").arg(root.lastSuccessText)
         return
       }
       root.tone = "bad"
@@ -263,7 +351,8 @@ Panel {
     root.tooltipText = root.databaseName + (data.state ? " · " + data.state : "")
     root.openUrl = root.safeUrl(data.url)
     root.lastGoodTooltip = String(data.tooltip || "")
-    root.lastSuccessText = Qt.formatDateTime(new Date(), "HH:mm")
+    var loc = Qt.locale(Commons.I18n.formatLocale)
+    root.lastSuccessText = new Date().toLocaleTimeString(loc, "HH:mm")
     root.staleNote = ""
   }
 
@@ -278,10 +367,11 @@ Panel {
       root.applyPayload({
         name: root.setting("database", "PlanetScale"),
         tone: "bad",
-        tooltip: "Could not read PlanetScale status.",
+        tooltip: strings.t("error.badJson"),
         url: "",
         error: "bad json",
         deployLines: [],
+        deployItems: [],
         metrics: []
       })
     }
@@ -291,10 +381,10 @@ Panel {
     if (saveProc.running) return
     var value = String(tokenField.text || "").trim()
     if (!value) {
-      root.tokenNote = "Paste a service token first."
+      root.tokenNote = strings.t("token.pasteFirst")
       return
     }
-    root.tokenNote = "Saving…"
+    root.tokenNote = strings.t("token.saving")
     saveProc.environment = { "PS_PLUGIN_TOKEN_VALUE": value }
     saveProc.command = ["python3", root.fetchScript, "--save-token"]
     saveProc.running = true
@@ -308,19 +398,18 @@ Panel {
     if (splitAt >= 0) line = text.substring(splitAt + 1)
     try {
       var data = JSON.parse(line)
-      root.tokenNote = String(data.message || "Saved the service token.")
+      root.tokenNote = String(data.message || strings.t("token.saved"))
       if (data.ok === true) {
         tokenField.text = ""
         root.refresh()
       }
     } catch (e) {
-      root.tokenNote = "Could not save the service token."
+      root.tokenNote = strings.t("token.saveError")
     }
   }
 
   function openDashboard() {
-    // bar.run goes through bash -lc. html_url comes from the API, so pass argv.
-    if (root.openUrl !== "") Util.execArgv(["xdg-open", root.openUrl])
+    root.openExternalUrl(root.openUrl)
   }
 
   function switchPanel(direction) {
@@ -342,17 +431,25 @@ Panel {
   onSettingsChanged: {
     root.pinIds = root.readPinIds()
     root.metricPeriod = root.readPeriod()
+    root.activeBranch = String(setting("branch", "main") || "main")
     root.refresh()
   }
 
   Component.onCompleted: {
     root.pinIds = root.readPinIds()
     root.metricPeriod = root.readPeriod()
+    root.activeBranch = String(setting("branch", "main") || "main")
+  }
+
+  Timer {
+    id: copyResetTimer
+    interval: 1400
+    onTriggered: root.copiedFlash = false
   }
 
   Timer {
     interval: Math.max(30, Number(root.setting("refreshIntervalSec", 60))) * 1000
-    running: true
+    running: !(root.bar && root.bar.sessionLocked)
     repeat: true
     triggeredOnStart: true
     onTriggered: root.refresh()
@@ -381,8 +478,8 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(380))
-    contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(520))
+    contentWidth: panel.fittedContentWidth(Style.space(396))
+    contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(540))
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -393,6 +490,16 @@ Panel {
       onTextKey: function(key) {
         if (key === "r" || key === "R") root.refresh()
         else if (key === "o" || key === "O") root.openDashboard()
+        else if (key === "[") root.cyclePeriod(-1)
+        else if (key === "]") root.cyclePeriod(1)
+      }
+      Keys.onLeftPressed: function(event) {
+        root.cycleChartTab(Commons.I18n.rightToLeft ? 1 : -1)
+        event.accepted = true
+      }
+      Keys.onRightPressed: function(event) {
+        root.cycleChartTab(Commons.I18n.rightToLeft ? -1 : 1)
+        event.accepted = true
       }
 
       Flickable {
@@ -410,7 +517,7 @@ Panel {
           id: column
           x: Style.spacing.hairline
           width: panelFlick.width - Style.spacing.hairline * 2
-          spacing: Style.space(8)
+          spacing: Style.space(10)
 
           PanelHero {
             width: parent.width
@@ -441,18 +548,126 @@ Panel {
                   busy: fetchProc.running
                   foreground: root.foreground
                   fontFamily: root.fontFamily
+                  tooltipText: strings.t("action.refresh")
                   onClicked: root.refresh()
                 }
 
                 PanelActionButton {
                   iconText: "󰏌"
-                  tooltipText: "Open in browser"
+                  tooltipText: strings.t("action.openBrowser")
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   enabled: root.openUrl !== ""
                   onClicked: root.openDashboard()
                 }
               }
+            }
+          }
+
+          // Compact branch & activity strip
+          Flow {
+            width: parent.width
+            spacing: Style.space(6)
+            visible: root.showBody
+
+            Repeater {
+              model: root.branchList.length > 0 ? root.branchList : [root.branchName]
+              delegate: BorderSurface {
+                id: branchPill
+                required property string modelData
+                readonly property bool selected: modelData === root.branchName
+                readonly property bool interactive: root.branchList.length > 1
+
+                implicitWidth: branchRow.implicitWidth + Style.space(12)
+                implicitHeight: branchRow.implicitHeight + Style.space(4)
+                radius: Style.cornerRadius
+                color: selected
+                  ? Style.selectedFillFor(root.foreground, Color.accent)
+                  : (branchMouse.containsMouse && interactive ? Style.hoverFillFor(root.foreground, Color.accent) : "transparent")
+                borderSpec: selected
+                  ? Border.flat(Util.alpha(Color.accent, 0.45), 1)
+                  : Border.flat(Util.alpha(root.foreground, 0.16), 1)
+                Behavior on color { ColorAnimation { duration: Style.duration(80) } }
+
+                Row {
+                  id: branchRow
+                  anchors.centerIn: parent
+                  spacing: Style.space(4)
+
+                  Text {
+                    text: "󰘬"
+                    textFormat: Text.PlainText
+                    color: branchPill.selected ? Color.accent : root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  Text {
+                    text: branchPill.modelData
+                    textFormat: Text.PlainText
+                    color: branchPill.selected ? root.foreground : root.dim
+                    font.bold: branchPill.selected
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                }
+
+                MouseArea {
+                  id: branchMouse
+                  anchors.fill: parent
+                  hoverEnabled: branchPill.interactive
+                  enabled: branchPill.interactive
+                  cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                  onClicked: root.setBranch(branchPill.modelData)
+                }
+              }
+            }
+
+            Repeater {
+              model: root.rowsIn("state")
+              delegate: BorderSurface {
+                id: statePill
+                required property var modelData
+                readonly property bool pinned: root.isPinned(modelData && modelData.id ? modelData.id : "")
+                implicitWidth: stateLabel.implicitWidth + Style.space(12)
+                implicitHeight: stateLabel.implicitHeight + Style.space(4)
+                radius: Style.cornerRadius
+                color: pinned
+                  ? Style.selectedFillFor(root.foreground, Color.accent)
+                  : (stateMouse.containsMouse ? Style.hoverFillFor(root.foreground, Color.accent) : "transparent")
+                borderSpec: Border.flat(Util.alpha(root.foreground, 0.16), 1)
+
+                Text {
+                  id: stateLabel
+                  anchors.centerIn: parent
+                  text: (statePill.pinned ? "● " : "") + (statePill.modelData.label || "") + " " + (statePill.modelData.value || "")
+                  textFormat: Text.PlainText
+                  color: statePill.pinned ? Color.accent : root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+
+                MouseArea {
+                  id: stateMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.togglePin(statePill.modelData.id || "")
+                }
+              }
+            }
+
+            Text {
+              visible: root.showActivity
+              text: root.status.flags || ""
+              textFormat: Text.PlainText
+              color: root.warnColor
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              height: Style.space(20)
+              verticalAlignment: Text.AlignVCenter
             }
           }
 
@@ -473,7 +688,7 @@ Panel {
             spacing: Style.space(6)
 
             PanelSectionHeader {
-              text: "SERVICE TOKEN"
+              text: strings.t("section.token")
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
@@ -492,7 +707,7 @@ Panel {
               id: tokenField
               width: parent.width
               password: true
-              placeholderText: "TOKEN_ID:TOKEN"
+              placeholderText: strings.t("token.placeholder")
               foreground: root.foreground
               font.family: root.fontFamily
               verticalPadding: Style.space(4)
@@ -516,119 +731,126 @@ Panel {
             }
           }
 
+          // Chart section: 1-row controls + area-filled plot + live hover timestamp legend
           Column {
+            id: chartBlock
             width: parent.width
-            spacing: Style.space(4)
-            visible: root.showBody
-
-            Flow {
-              width: parent.width
-              spacing: Style.space(8)
-
-              Text {
-                text: root.branchName
-                textFormat: Text.PlainText
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
-              }
-
-              Repeater {
-                model: root.rowsIn("state")
-                delegate: MetricChip {}
-              }
-
-              Text {
-                visible: root.showActivity
-                text: root.status.flags || ""
-                textFormat: Text.PlainText
-                color: root.dim
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
-              }
-            }
-          }
-
-          Column {
-            width: parent.width
-            spacing: Style.space(4)
-            visible: root.rowsIn("insights").length > 0
+            spacing: Style.space(6)
+            visible: root.showBody && root.chartList.length > 0
 
             PanelSeparator { width: parent.width; foreground: root.foreground }
-            PanelSectionHeader {
-              text: "INSIGHTS"
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-            }
 
-            Row {
+            Item {
               width: parent.width
-              spacing: Style.space(8)
-
-              Repeater {
-                model: root.periodOptions
-                delegate: Text {
-                  required property string modelData
-                  text: modelData
-                  textFormat: Text.PlainText
-                  color: modelData === root.metricPeriod ? Style.selectedStateColor(root.foreground, Color.accent) : root.dim
-                  font.bold: modelData === root.metricPeriod
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-
-                  MouseArea {
-                    anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: root.setPeriod(modelData)
-                  }
-                }
-              }
-            }
-
-            Column {
-              id: chartBlock
-              width: parent.width
-              spacing: Style.space(4)
-              visible: root.chartList.length > 0
+              height: Math.max(tabRow.implicitHeight, periodRow.implicitHeight)
 
               Row {
-                width: parent.width
-                spacing: Style.space(8)
+                id: tabRow
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(2)
 
                 Repeater {
                   model: root.chartList
-                  delegate: Text {
+                  delegate: BorderSurface {
+                    id: tabBtn
                     required property var modelData
-                    text: modelData.label || ""
-                    textFormat: Text.PlainText
-                    color: modelData.id === root.activeChartId ? Style.selectedStateColor(root.foreground, Color.accent) : root.dim
-                    font.bold: modelData.id === root.activeChartId
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
+                    readonly property bool active: modelData.id === root.activeChartId
+                    implicitWidth: tabLabel.implicitWidth + Style.space(10)
+                    implicitHeight: tabLabel.implicitHeight + Style.space(4)
+                    radius: Style.cornerRadius
+                    borderSpec: Border.none()
+                    color: active
+                      ? Style.selectedFillFor(root.foreground, Color.accent)
+                      : (tabMouse.containsMouse ? Style.hoverFillFor(root.foreground, Color.accent) : "transparent")
+                    Behavior on color { ColorAnimation { duration: Style.duration(80) } }
+
+                    Text {
+                      id: tabLabel
+                      anchors.centerIn: parent
+                      text: tabBtn.modelData.label || ""
+                      textFormat: Text.PlainText
+                      color: tabBtn.active ? Style.selectedStateColor(root.foreground, Color.accent) : root.dim
+                      font.bold: tabBtn.active
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
 
                     MouseArea {
+                      id: tabMouse
                       anchors.fill: parent
+                      hoverEnabled: true
                       cursorShape: Qt.PointingHandCursor
-                      onClicked: root.chartTab = modelData.id || ""
+                      onClicked: root.chartTab = tabBtn.modelData.id || ""
                     }
                   }
                 }
               }
 
-              ChartPlot {
-                id: plot
-                width: parent.width
-                height: Style.space(72)
-                chart: root.activeChart
-                foreground: root.foreground
-                accentColor: Color.accent
-                warningColor: root.warnColor
-              }
+              Row {
+                id: periodRow
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(2)
 
-              Flow {
-                width: parent.width
-                spacing: Style.space(8)
-                visible: root.activeSeries.length > 0
+                Repeater {
+                  model: root.periodOptions
+                  delegate: BorderSurface {
+                    id: periodBtn
+                    required property string modelData
+                    readonly property bool active: modelData === root.metricPeriod
+                    implicitWidth: periodLabel.implicitWidth + Style.space(8)
+                    implicitHeight: periodLabel.implicitHeight + Style.space(4)
+                    radius: Style.cornerRadius
+                    borderSpec: Border.none()
+                    color: active
+                      ? Style.selectedFillFor(root.foreground, Color.accent)
+                      : (periodMouse.containsMouse ? Style.hoverFillFor(root.foreground, Color.accent) : "transparent")
+                    Behavior on color { ColorAnimation { duration: Style.duration(80) } }
+
+                    Text {
+                      id: periodLabel
+                      anchors.centerIn: parent
+                      text: periodBtn.modelData
+                      textFormat: Text.PlainText
+                      color: periodBtn.active ? Style.selectedStateColor(root.foreground, Color.accent) : root.dim
+                      font.bold: periodBtn.active
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+
+                    MouseArea {
+                      id: periodMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.setPeriod(periodBtn.modelData)
+                    }
+                  }
+                }
+              }
+            }
+
+            ChartPlot {
+              id: plot
+              width: parent.width
+              height: Style.space(86)
+              chart: root.activeChart
+              foreground: root.foreground
+              accentColor: Color.accent
+              warningColor: root.warnColor
+            }
+
+            Item {
+              width: parent.width
+              height: Math.max(legendRow.implicitHeight, hoverTimeText.implicitHeight)
+              visible: root.activeSeries.length > 0
+
+              Row {
+                id: legendRow
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(10)
 
                 Repeater {
                   model: root.activeSeries
@@ -637,7 +859,7 @@ Panel {
                     spacing: Style.space(4)
 
                     Rectangle {
-                      width: Style.space(10)
+                      width: Style.space(8)
                       height: Style.space(2)
                       radius: height / 2
                       anchors.verticalCenter: parent.verticalCenter
@@ -651,7 +873,7 @@ Panel {
                         return plot.hoverIndex < 0 || value === "" ? label : label + " " + value
                       }
                       textFormat: Text.PlainText
-                      color: root.foreground
+                      color: plot.hoverIndex >= 0 ? root.foreground : root.dim
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
                       anchors.verticalCenter: parent.verticalCenter
@@ -659,88 +881,299 @@ Panel {
                   }
                 }
               }
-            }
 
-            NumberFlow { group: "insights" }
+              Text {
+                id: hoverTimeText
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: plot.hoverIndex >= 0 ? root.chartHoverTime(root.activeChart, plot.hoverIndex) : plot.peakLabel
+                textFormat: Text.PlainText
+                color: plot.hoverIndex >= 0 ? Color.accent : root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
           }
 
+          // Scannable 3-column stat grid (click any card to pin to bar)
           Column {
             width: parent.width
-            spacing: Style.space(4)
-            visible: root.showBody
+            spacing: Style.space(6)
+            visible: root.showBody && root.gridMetrics.length > 0
 
             PanelSeparator { width: parent.width; foreground: root.foreground }
 
-            Row {
+            Grid {
+              id: statGrid
               width: parent.width
-              spacing: Style.space(8)
+              columns: 3
+              columnSpacing: Style.space(6)
+              rowSpacing: Style.space(6)
 
-              PanelSectionHeader {
-                text: "DEPLOYS"
-                foreground: root.foreground
-                fontFamily: root.fontFamily
+              Repeater {
+                model: root.gridMetrics
+                delegate: StatCard {
+                  width: Math.floor((statGrid.width - statGrid.columnSpacing * 2) / 3)
+                }
               }
+            }
+          }
+
+          // Open deploys (only shown when non-empty; clickable to open in browser)
+          Column {
+            width: parent.width
+            spacing: Style.space(4)
+            visible: root.showBody && root.deployItems.length > 0
+
+            PanelSeparator { width: parent.width; foreground: root.foreground }
+            PanelSectionHeader {
+              text: strings.t("section.deploys")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
             }
 
             Repeater {
-              model: root.deployLines
-              delegate: Text {
-                required property string modelData
+              model: root.deployItems
+              delegate: BorderSurface {
+                id: deployRow
+                required property var modelData
+                readonly property bool hasUrl: root.safeUrl(modelData.url) !== ""
                 width: column.width
-                text: modelData
-                textFormat: Text.PlainText
-                elide: Text.ElideRight
-                maximumLineCount: 1
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
+                implicitHeight: deployInner.implicitHeight + Style.space(8)
+                radius: Style.cornerRadius
+                borderSpec: Border.none()
+                color: deployMouse.containsMouse && hasUrl
+                  ? Style.hoverFillFor(root.foreground, Color.accent)
+                  : Style.normalFillFor(root.foreground, Color.accent)
+                Behavior on color { ColorAnimation { duration: Style.duration(80) } }
+
+                Item {
+                  id: deployInner
+                  anchors.fill: parent
+                  anchors.leftMargin: Style.space(8)
+                  anchors.rightMargin: Style.space(8)
+                  implicitHeight: Math.max(deployTitle.implicitHeight, deployState.implicitHeight)
+
+                  Row {
+                    anchors.left: parent.left
+                    anchors.right: deployState.left
+                    anchors.rightMargin: Style.space(8)
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Style.space(6)
+
+                    Rectangle {
+                      width: Style.space(6)
+                      height: Style.space(6)
+                      radius: width / 2
+                      anchors.verticalCenter: parent.verticalCenter
+                      color: deployRow.modelData.tone === "bad"
+                        ? root.urgent
+                        : (deployRow.modelData.tone === "warn" ? root.warnColor : Color.accent)
+                    }
+
+                    Text {
+                      id: deployTitle
+                      width: Math.max(0, parent.width - Style.space(12))
+                      text: deployRow.modelData.label || ""
+                      textFormat: Text.PlainText
+                      elide: Text.ElideRight
+                      color: root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.bodySmall
+                    }
+                  }
+
+                  Text {
+                    id: deployState
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: deployRow.modelData.state || ""
+                    textFormat: Text.PlainText
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+                }
+
+                MouseArea {
+                  id: deployMouse
+                  anchors.fill: parent
+                  hoverEnabled: deployRow.hasUrl
+                  enabled: deployRow.hasUrl
+                  cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                  onClicked: root.openExternalUrl(deployRow.modelData.url)
+                }
+
+                PanelToolTip {
+                  visible: deployRow.hasUrl && deployMouse.containsMouse
+                  text: strings.t("hint.openDeploy")
+                  fontFamily: root.fontFamily
+                }
               }
             }
           }
 
+          // Top error query (only shown when errors > 0; click to copy SQL)
           Column {
             width: parent.width
             spacing: Style.space(4)
-            visible: root.rowsIn("branch").length > 0
+            visible: root.showBody && root.queryErrorSql !== ""
 
             PanelSeparator { width: parent.width; foreground: root.foreground }
-            PanelSectionHeader {
-              text: "BRANCH"
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-            }
 
-            NumberFlow { group: "branch" }
-          }
-
-          Column {
-            width: parent.width
-            spacing: Style.space(4)
-            visible: root.rowsIn("queries").length > 0
-
-            PanelSeparator { width: parent.width; foreground: root.foreground }
-            PanelSectionHeader {
-              text: "QUERIES"
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-            }
-
-            NumberFlow { group: "queries" }
-
-            Text {
-              visible: root.status.queryDetail !== "" && root.status.queryDetail !== undefined
+            Item {
               width: parent.width
-              text: root.status.queryDetail || ""
-              textFormat: Text.PlainText
-              elide: Text.ElideRight
-              maximumLineCount: 1
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
+              height: errorHeader.implicitHeight
+
+              PanelSectionHeader {
+                id: errorHeader
+                anchors.left: parent.left
+                text: strings.t("section.topError")
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+              }
+
+              Text {
+                anchors.right: parent.right
+                anchors.verticalCenter: errorHeader.verticalCenter
+                text: root.copiedFlash
+                  ? strings.t("hint.copied")
+                  : strings.tn("query.errors", root.queryErrorCount).arg(Commons.I18n.formatNumber(root.queryErrorCount))
+                textFormat: Text.PlainText
+                color: root.copiedFlash ? Color.accent : root.urgent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+              }
+            }
+
+            BorderSurface {
+              id: sqlCard
+              width: parent.width
+              implicitHeight: sqlText.implicitHeight + Style.space(10)
+              radius: Style.cornerRadius
+              color: sqlMouse.pressed
+                ? Style.pressedFillFor(root.foreground, Color.accent)
+                : (sqlMouse.containsMouse ? Style.hoverFillFor(root.foreground, Color.accent) : Style.normalFillFor(root.foreground, Color.accent))
+              borderSpec: Border.flat(Util.alpha(root.copiedFlash ? Color.accent : root.foreground, root.copiedFlash ? 0.55 : 0.14), 1)
+              Behavior on color { ColorAnimation { duration: Style.duration(80) } }
+
+              Text {
+                id: sqlText
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(8)
+                anchors.rightMargin: Style.space(8)
+                text: root.queryErrorSql
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                maximumLineCount: 2
+                wrapMode: Text.WrapAnywhere
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+
+              MouseArea {
+                id: sqlMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.copySql(root.queryErrorSql)
+              }
+
+              PanelToolTip {
+                visible: sqlMouse.containsMouse
+                text: root.copiedFlash ? strings.t("hint.copied") : strings.t("hint.copySql")
+                fontFamily: root.fontFamily
+              }
             }
           }
         }
       }
+    }
+  }
+
+  component StatCard: BorderSurface {
+    id: card
+    required property var modelData
+    readonly property bool pinned: root.isPinned(modelData && modelData.id ? modelData.id : "")
+    readonly property bool pinnable: !!(modelData && modelData.pin)
+    readonly property bool isAlert: modelData && modelData.id === "errors" && root.queryErrorCount > 0
+
+    implicitHeight: cardCol.implicitHeight + Style.space(10)
+    radius: Style.cornerRadius
+    color: cardMouse.pressed && pinnable
+      ? Style.pressedFillFor(root.foreground, Color.accent)
+      : (pinned
+        ? Style.selectedFillFor(root.foreground, Color.accent)
+        : (cardMouse.containsMouse && pinnable
+          ? Style.hoverFillFor(root.foreground, Color.accent)
+          : Style.normalFillFor(root.foreground, Color.accent)))
+    borderSpec: pinned
+      ? Border.flat(Util.alpha(Color.accent, 0.5), 1)
+      : Border.flat(Util.alpha(root.foreground, cardMouse.containsMouse && pinnable ? 0.25 : 0.1), 1)
+    Behavior on color { ColorAnimation { duration: Style.duration(80) } }
+
+    Rectangle {
+      visible: card.pinned
+      width: Style.space(5)
+      height: Style.space(5)
+      radius: width / 2
+      color: Color.accent
+      anchors.top: parent.top
+      anchors.right: parent.right
+      anchors.topMargin: Style.space(6)
+      anchors.rightMargin: Style.space(6)
+    }
+
+    Column {
+      id: cardCol
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(8)
+      anchors.rightMargin: Style.space(8)
+      spacing: Style.space(2)
+
+      Text {
+        width: parent.width - (card.pinned ? Style.space(10) : 0)
+        text: String(card.modelData.label || "").toUpperCase()
+        textFormat: Text.PlainText
+        elide: Text.ElideRight
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Math.max(9, Style.font.caption - 1)
+        font.letterSpacing: 0.6
+      }
+
+      Text {
+        width: parent.width
+        text: root.formatCompactMetricValue(card.modelData)
+        textFormat: Text.PlainText
+        elide: Text.ElideRight
+        color: card.isAlert ? root.urgent : root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.bold: true
+      }
+    }
+
+    MouseArea {
+      id: cardMouse
+      anchors.fill: parent
+      hoverEnabled: card.pinnable
+      enabled: card.pinnable
+      cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+      onClicked: root.togglePin(card.modelData.id || "")
+    }
+
+    PanelToolTip {
+      visible: card.pinnable && cardMouse.containsMouse
+      text: card.pinned ? strings.t("hint.unpin") : strings.t("hint.pin")
+      fontFamily: root.fontFamily
     }
   }
 
@@ -853,29 +1286,8 @@ Panel {
 
     PanelToolTip {
       visible: btn.tooltipText !== "" && mouse.containsMouse
-      text: btn.busy ? "Refreshing…" : btn.tooltipText
+      text: btn.busy ? strings.t("action.refreshing") : btn.tooltipText
       fontFamily: btn.fontFamily
-    }
-  }
-
-  component MetricChip: Text {
-    id: chip
-    required property var modelData
-    readonly property bool pinned: root.isPinned(modelData && modelData.id ? modelData.id : "")
-    readonly property string pinValue: modelData && modelData.pin ? modelData.pin : ""
-
-    text: (pinned ? "● " : "") + (modelData.label || "") + " " + (modelData.value || "")
-    textFormat: Text.PlainText
-    color: pinValue !== "" ? root.foreground : root.dim
-    font.bold: pinned
-    font.family: root.fontFamily
-    font.pixelSize: Style.font.bodySmall
-
-    MouseArea {
-      anchors.fill: parent
-      enabled: chip.pinValue !== ""
-      cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-      onClicked: root.togglePin(modelData.id || "")
     }
   }
 
@@ -895,6 +1307,27 @@ Panel {
         if (points.length > count) count = points.length
       }
       return count
+    }
+
+    readonly property real peakValue: {
+      var series = chart && chart.series ? chart.series : []
+      var maxValue = 0
+      for (var s = 0; s < series.length; s++) {
+        var points = series[s].points || []
+        for (var i = 0; i < points.length; i++) {
+          var v = sample(points[i])
+          if (!isNaN(v) && v > maxValue) maxValue = v
+        }
+      }
+      if (chart && chart.scale === "percent") maxValue = Math.max(100, maxValue)
+      return maxValue
+    }
+
+    readonly property string peakLabel: {
+      if (!chart || peakValue <= 0) return ""
+      var unit = chart.unit || ""
+      var shown = peakValue >= 100 ? Math.round(peakValue) : (peakValue >= 10 ? Math.round(peakValue * 10) / 10 : Math.round(peakValue * 100) / 100)
+      return "max " + String(shown) + unit
     }
 
     function sample(value) {
@@ -926,22 +1359,14 @@ Panel {
       var count = plot.pointCount
       if (!series.length || count === 0 || width < 2 || height < 2) return
 
-      var maxValue = 0
-      for (var s = 0; s < series.length; s++) {
-        var points = series[s].points || []
-        for (var i = 0; i < points.length; i++) {
-          var value = plot.sample(points[i])
-          if (!isNaN(value) && value > maxValue) maxValue = value
-        }
-      }
-      if (chart.scale === "percent") maxValue = Math.max(100, maxValue)
-      if (maxValue <= 0) maxValue = 1
+      var maxValue = plot.peakValue > 0 ? plot.peakValue : 1
 
       function yAt(value) {
-        return height - 2 - (value / maxValue) * (height - 4)
+        return height - 3 - (value / maxValue) * (height - 6)
       }
 
-      ctx.strokeStyle = Qt.rgba(plot.foreground.r, plot.foreground.g, plot.foreground.b, 0.16)
+      // Subtle horizontal guide lines
+      ctx.strokeStyle = Qt.rgba(plot.foreground.r, plot.foreground.g, plot.foreground.b, 0.1)
       ctx.lineWidth = 1
       for (var grid = 0; grid <= 2; grid++) {
         var gy = Math.round(yAt(maxValue * grid / 2)) + 0.5
@@ -951,13 +1376,47 @@ Panel {
         ctx.stroke()
       }
 
+      // Soft area fill under the primary (last) series
+      var primary = series[series.length - 1]
+      var primaryPoints = primary && primary.points ? primary.points : []
+      var primaryColor = root.chartColor(primary && primary.id ? primary.id : "")
+      var firstX = -1
+      var lastX = -1
+      ctx.beginPath()
+      var fillStarted = false
+      for (var p = 0; p < primaryPoints.length; p++) {
+        var pv = plot.sample(primaryPoints[p])
+        if (isNaN(pv)) continue
+        var px = plot.xAt(p, count)
+        var py = yAt(pv)
+        if (!fillStarted) {
+          firstX = px
+          ctx.moveTo(px, py)
+          fillStarted = true
+        } else {
+          ctx.lineTo(px, py)
+        }
+        lastX = px
+      }
+      if (fillStarted && lastX > firstX) {
+        ctx.lineTo(lastX, height - 2)
+        ctx.lineTo(firstX, height - 2)
+        ctx.closePath()
+        var grad = ctx.createLinearGradient(0, 0, 0, height)
+        grad.addColorStop(0, Qt.rgba(primaryColor.r, primaryColor.g, primaryColor.b, 0.18))
+        grad.addColorStop(1, Qt.rgba(primaryColor.r, primaryColor.g, primaryColor.b, 0.0))
+        ctx.fillStyle = grad
+        ctx.fill()
+      }
+
+      // Series lines
       ctx.lineJoin = "round"
       ctx.lineCap = "round"
       for (var seriesIndex = 0; seriesIndex < series.length; seriesIndex++) {
         var line = series[seriesIndex].points || []
         ctx.beginPath()
         ctx.strokeStyle = root.chartColor(series[seriesIndex].id || "")
-        ctx.lineWidth = seriesIndex === series.length - 1 ? 1.75 : 1.25
+        ctx.lineWidth = seriesIndex === series.length - 1 ? 1.8 : 1.2
         var started = false
         for (var point = 0; point < line.length; point++) {
           var sample = plot.sample(line[point])
@@ -979,7 +1438,7 @@ Panel {
 
       if (plot.hoverIndex < 0 || plot.hoverIndex >= count) return
       var hoverX = plot.xAt(plot.hoverIndex, count)
-      ctx.strokeStyle = Qt.rgba(plot.foreground.r, plot.foreground.g, plot.foreground.b, 0.35)
+      ctx.strokeStyle = Qt.rgba(plot.foreground.r, plot.foreground.g, plot.foreground.b, 0.3)
       ctx.lineWidth = 1
       ctx.beginPath()
       ctx.moveTo(hoverX, 0)
@@ -991,7 +1450,7 @@ Panel {
         if (isNaN(markedValue)) continue
         ctx.fillStyle = root.chartColor(series[mark].id || "")
         ctx.beginPath()
-        ctx.arc(hoverX, yAt(markedValue), 2.5, 0, Math.PI * 2)
+        ctx.arc(hoverX, yAt(markedValue), 2.8, 0, Math.PI * 2)
         ctx.fill()
       }
     }
@@ -1012,17 +1471,6 @@ Panel {
         plot.hoverIndex = index
       }
       onExited: plot.hoverIndex = -1
-    }
-  }
-
-  component NumberFlow: Flow {
-    property string group: ""
-    width: parent ? parent.width : 0
-    spacing: Style.space(8)
-
-    Repeater {
-      model: root.rowsIn(group)
-      delegate: MetricChip {}
     }
   }
 }

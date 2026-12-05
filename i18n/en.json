@@ -1,0 +1,26 @@
+{
+  "action.refresh": "Refresh (r)",
+  "action.refreshing": "Refreshing…",
+  "action.openBrowser": "Open in browser (o)",
+  "section.token": "SERVICE TOKEN",
+  "section.metrics": "METRICS",
+  "section.deploys": "OPEN DEPLOYS",
+  "section.topError": "TOP ERROR QUERY",
+  "hint.pin": "Click to pin to bar",
+  "hint.unpin": "Pinned to bar · click to unpin",
+  "hint.copySql": "Click to copy SQL",
+  "hint.copied": "Copied SQL",
+  "hint.openDeploy": "Open deploy request",
+  "token.placeholder": "TOKEN_ID:TOKEN",
+  "token.pasteFirst": "Paste a service token first.",
+  "token.saving": "Saving…",
+  "token.saved": "Saved the service token.",
+  "token.saveError": "Could not save the service token.",
+  "error.stale": "Update failed · last ok %1",
+  "error.badJson": "Could not read PlanetScale status.",
+  "error.missingSettings": "Set organization and database on the plugin entry in ~/.config/omarchy/shell.json.",
+  "query.errors": {
+    "one": "%1 error",
+    "other": "%1 errors"
+  }
+}
