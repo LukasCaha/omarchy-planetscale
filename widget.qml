@@ -11,13 +11,13 @@ BarWidget {
   readonly property var panelItem: panelLoader.item
   readonly property bool opened: panelItem ? panelItem.opened === true : false
   readonly property bool popoutSwitchClosing: panelItem ? panelItem.popoutSwitchClosing === true : false
-  readonly property color warnColor: "#e0b341"
+  readonly property color warnColor: Color.warning
   readonly property string tone: panelItem ? panelItem.tone : "ok"
   readonly property color logoColor: tone === "bad"
-    ? (bar ? bar.urgent : Color.urgent)
+    ? (bar ? bar.urgent : Color.bar.active)
     : tone === "warn"
       ? warnColor
-      : (bar ? bar.barForeground : Color.foreground)
+      : (bar ? bar.barForeground : Color.bar.text)
 
   readonly property string pinText: panelItem ? panelItem.barPinText : ""
   readonly property real iconSlot: Style.bar.iconSlot

@@ -27,7 +27,7 @@ Panel {
   property string metricPeriod: "1h"
   property string chartTab: "latency"
   readonly property var periodOptions: ["15m", "1h", "6h", "1d", "7d"]
-  readonly property color warnColor: "#e0b341"
+  readonly property color warnColor: Color.warning
   readonly property var chartList: {
     var charts = root.status ? root.status.charts : []
     return charts && charts.length ? charts : []
@@ -42,9 +42,9 @@ Panel {
   readonly property string activeChartId: activeChart && activeChart.id ? activeChart.id : ""
   readonly property var activeSeries: activeChart && activeChart.series ? activeChart.series : []
 
-  readonly property color foreground: bar ? bar.barForeground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
-  readonly property color dim: Qt.darker(foreground, 1.45)
+  readonly property color foreground: Color.popups.text
+  readonly property color urgent: Color.urgent
+  readonly property color dim: Util.alpha(foreground, 0.65)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property string fetchScript: scriptPath(Qt.resolvedUrl("fetch.py"))
   readonly property var deployLines: status.deployLines || []
@@ -429,7 +429,7 @@ Panel {
             iconComponent: Component {
               PlanetScaleLogo {
                 iconSize: Style.font.display
-                color: root.tone === "bad" ? root.urgent : root.foreground
+                color: root.tone === "bad" ? root.urgent : (root.tone === "warn" ? root.warnColor : root.foreground)
               }
             }
 
@@ -437,12 +437,10 @@ Panel {
               Row {
                 spacing: Style.space(4)
 
-                PanelActionButton {
-                  iconText: "󰑐"
-                  tooltipText: "Refresh"
+                RefreshButton {
+                  busy: fetchProc.running
                   foreground: root.foreground
                   fontFamily: root.fontFamily
-                  enabled: !fetchProc.running
                   onClicked: root.refresh()
                 }
 
@@ -573,7 +571,7 @@ Panel {
                   required property string modelData
                   text: modelData
                   textFormat: Text.PlainText
-                  color: modelData === root.metricPeriod ? root.foreground : root.dim
+                  color: modelData === root.metricPeriod ? Style.selectedStateColor(root.foreground, Color.accent) : root.dim
                   font.bold: modelData === root.metricPeriod
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.bodySmall
@@ -603,7 +601,7 @@ Panel {
                     required property var modelData
                     text: modelData.label || ""
                     textFormat: Text.PlainText
-                    color: modelData.id === root.activeChartId ? root.foreground : root.dim
+                    color: modelData.id === root.activeChartId ? Style.selectedStateColor(root.foreground, Color.accent) : root.dim
                     font.bold: modelData.id === root.activeChartId
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.bodySmall
@@ -623,6 +621,8 @@ Panel {
                 height: Style.space(72)
                 chart: root.activeChart
                 foreground: root.foreground
+                accentColor: Color.accent
+                warningColor: root.warnColor
               }
 
               Flow {
@@ -744,6 +744,120 @@ Panel {
     }
   }
 
+  component RefreshButton: BorderSurface {
+    id: btn
+    property bool busy: false
+    property color foreground: root.foreground
+    property string fontFamily: root.fontFamily
+    property string tooltipText: "Refresh"
+    property real fontSize: Style.font.icon
+    property real size: Math.round(Math.max(Style.space(22), fontSize + Style.spacing.sm * 2)) | 1
+    property bool justFinished: false
+    signal clicked()
+
+    onBusyChanged: {
+      if (!busy) {
+        justFinished = true
+        finishFlash.restart()
+      }
+    }
+
+    Timer {
+      id: finishFlash
+      interval: Style.duration(260)
+      onTriggered: btn.justFinished = false
+    }
+
+    implicitWidth: size
+    implicitHeight: size
+    radius: Style.cornerRadius
+    borderSpec: Border.none()
+
+    readonly property bool _hot: mouse.containsMouse && !btn.busy
+    color: mouse.pressed && !btn.busy
+      ? Style.pressedFillFor(btn.foreground, Color.accent)
+      : (_hot ? Style.hoverFillFor(btn.foreground, Color.accent) : "transparent")
+    Behavior on color { ColorAnimation { duration: Style.duration(80) } }
+
+    scale: mouse.pressed && !btn.busy ? 0.92 : 1.0
+    Behavior on scale { NumberAnimation { duration: Style.duration(90); easing.type: Easing.OutCubic } }
+
+    Text {
+      id: glyph
+      x: Math.round((btn.width - width) / 2)
+      y: Math.round((btn.height - height) / 2)
+      textFormat: Text.PlainText
+      text: "󰑐"
+      color: btn.justFinished ? Color.accent : btn.foreground
+      font.family: btn.fontFamily
+      font.pixelSize: btn.fontSize
+      opacity: btn.busy ? 0 : 1
+      scale: btn.busy ? 0.85 : 1.0
+      Behavior on color { ColorAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
+      Behavior on opacity { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+      Behavior on scale { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+    }
+
+    Row {
+      id: dots
+      anchors.centerIn: parent
+      spacing: Math.max(2, Math.round(Style.space(2)))
+      opacity: btn.busy ? 1 : 0
+      scale: btn.busy ? 1.0 : 0.85
+      Behavior on opacity { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+      Behavior on scale { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+
+      Repeater {
+        model: 3
+        delegate: Rectangle {
+          id: dot
+          required property int index
+          property real dotSize: Math.max(2, Math.round(Style.space(3)))
+          width: dotSize
+          height: dotSize
+          radius: dotSize / 2
+          color: Color.accent
+          opacity: 0.35
+
+          SequentialAnimation {
+            running: btn.busy && Style.duration(600) > 0
+            loops: Animation.Infinite
+            PauseAnimation { duration: Style.duration(dot.index * 130) }
+            ParallelAnimation {
+              NumberAnimation { target: dot; property: "opacity"; to: 1.0; duration: Style.duration(220); easing.type: Easing.OutCubic }
+              NumberAnimation { target: dot; property: "scale"; to: 1.2; duration: Style.duration(220); easing.type: Easing.OutCubic }
+            }
+            ParallelAnimation {
+              NumberAnimation { target: dot; property: "opacity"; to: 0.3; duration: Style.duration(260); easing.type: Easing.OutCubic }
+              NumberAnimation { target: dot; property: "scale"; to: 0.85; duration: Style.duration(260); easing.type: Easing.OutCubic }
+            }
+            PauseAnimation { duration: Style.duration((2 - dot.index) * 130) }
+            onRunningChanged: {
+              if (!running) {
+                dot.opacity = btn.busy ? 0.9 : 0.35
+                dot.scale = 1.0
+              }
+            }
+          }
+        }
+      }
+    }
+
+    MouseArea {
+      id: mouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: btn.busy ? Qt.ArrowCursor : Qt.PointingHandCursor
+      onClicked: if (!btn.busy) btn.clicked()
+    }
+
+    PanelToolTip {
+      visible: btn.tooltipText !== "" && mouse.containsMouse
+      text: btn.busy ? "Refreshing…" : btn.tooltipText
+      fontFamily: btn.fontFamily
+    }
+  }
+
   component MetricChip: Text {
     id: chip
     required property var modelData
@@ -768,7 +882,9 @@ Panel {
   component ChartPlot: Canvas {
     id: plot
     property var chart: null
-    property color foreground: "#888888"
+    property color foreground: Color.popups.text
+    property color accentColor: Color.accent
+    property color warningColor: Color.warning
     property int hoverIndex: -1
 
     readonly property int pointCount: {
@@ -799,6 +915,8 @@ Panel {
     onWidthChanged: requestPaint()
     onHeightChanged: requestPaint()
     onForegroundChanged: requestPaint()
+    onAccentColorChanged: requestPaint()
+    onWarningColorChanged: requestPaint()
     onHoverIndexChanged: requestPaint()
 
     onPaint: {
