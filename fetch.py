@@ -1581,13 +1581,12 @@ def save_token(path, raw):
 
 
 def _read_token_input():
-    if not sys.stdin.isatty():
-        raw = sys.stdin.readline(TOKEN_LIMIT + 65)
-        if len(raw) > TOKEN_LIMIT + 64:
-            raise ConfigError("Paste one line, TOKEN_ID:TOKEN, with no spaces.")
-        if raw:
-            return raw
-    return os.environ.pop("PS_PLUGIN_TOKEN_VALUE", "")
+    if sys.stdin is None or sys.stdin.isatty():
+        return ""
+    raw = sys.stdin.readline(TOKEN_LIMIT + 65)
+    if len(raw) > TOKEN_LIMIT + 64:
+        raise ConfigError("Paste one line, TOKEN_ID:TOKEN, with no spaces.")
+    return raw
 
 
 def _main(argv):

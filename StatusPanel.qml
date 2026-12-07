@@ -102,17 +102,44 @@ Panel {
 
   property string databaseName: "PlanetScale"
   property string branchName: "main"
+  property bool startupHardened: false
+  property bool pendingRefresh: false
+  property int fetchGeneration: 0
+
+  function sanitizeText(value, maxLen) {
+    var limit = maxLen || 120
+    var cleaned = String(value || "").replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, " ")
+    var compact = cleaned.replace(/\s+/g, " ").trim()
+    if (compact.length <= limit) return compact
+    return compact.substring(0, limit - 1) + "…"
+  }
+
+  function neutralizeMarkup(value, maxLen) {
+    return root.sanitizeText(value, maxLen).replace(/</g, "\u2039").replace(/>/g, "\u203a")
+  }
+
+  function isValidSlug(value) {
+    var text = String(value || "").trim()
+    if (!text || text === "." || text === "..") return false
+    return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(text)
+  }
+
+  function clearTokenInput() {
+    if (tokenField.text !== "") tokenField.text = ""
+    saveProc.secret = ""
+  }
 
   function textOr(value, fallback) {
-    if (value === undefined || value === null || String(value) === "") return fallback
-    return String(value)
+    var text = root.sanitizeText(value, 80)
+    if (text === "") return fallback
+    return text
   }
 
   function syncNames(data) {
     var configuredDatabase = setting("database", "")
     var configuredBranch = root.activeBranch || setting("branch", "main")
-    root.databaseName = root.textOr(data ? data["name"] : "", configuredDatabase ? String(configuredDatabase) : "PlanetScale")
-    root.branchName = root.textOr(data ? data["branch"] : "", configuredBranch ? String(configuredBranch) : "main")
+    root.databaseName = root.textOr(data ? data["name"] : "", configuredDatabase ? root.sanitizeText(configuredDatabase, 80) : "PlanetScale")
+    root.branchName = root.textOr(data ? data["branch"] : "", configuredBranch ? root.sanitizeText(configuredBranch, 80) : "main")
   }
 
   function scriptPath(url) {
@@ -123,9 +150,14 @@ Panel {
 
   function safeUrl(url) {
     var text = String(url || "")
-    if (text.indexOf("https://") !== 0) return ""
-    if (/[\s'"`;\x00-\x1f\x7f]/.test(text))
+    if (!text || text.length > 2048) return ""
+    if (/[\s'"`;\\\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(text))
       return ""
+    if (!/^https:\/\/app\.planetscale\.com(?::443)?(?:\/[^\s]*)?$/i.test(text))
+      return ""
+    var authorityEnd = text.indexOf("/", 8)
+    var authority = authorityEnd >= 0 ? text.substring(8, authorityEnd) : text.substring(8)
+    if (authority.indexOf("@") >= 0) return ""
     return text
   }
 
@@ -136,9 +168,12 @@ Panel {
   }
 
   function copySql(sql) {
-    var text = String(sql || "").trim()
-    if (!text) return
-    Util.execArgv(["wl-copy", "--", text])
+    var text = root.sanitizeText(sql, 400)
+    if (!text || copyProc.running) return
+    copyProc.payload = text
+    copyProc.stdinEnabled = true
+    copyProc.command = ["wl-copy"]
+    copyProc.running = true
     root.copiedFlash = true
     copyResetTimer.restart()
   }
@@ -230,9 +265,13 @@ Panel {
     if (!source.database && !source.organization) return
     var entry = { id: root.moduleName }
     for (var key in source) {
-      if (key !== "id" && key !== "barMetric") entry[key] = source[key]
+      if (Object.prototype.hasOwnProperty.call(source, key) && key !== "id" && key !== "barMetric")
+        entry[key] = source[key]
     }
-    for (var name in values) entry[name] = values[name]
+    for (var name in values) {
+      if (Object.prototype.hasOwnProperty.call(values, name))
+        entry[name] = values[name]
+    }
     root.settings = entry
     if (root.hostWidget && "settings" in root.hostWidget) root.hostWidget.settings = entry
     if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function")
@@ -247,6 +286,7 @@ Panel {
     if (!value || value === root.metricPeriod) return
     root.metricPeriod = value
     root.persistSettings({ metricPeriod: value })
+    root.fetchGeneration += 1
     root.refresh()
   }
 
@@ -269,10 +309,11 @@ Panel {
   }
 
   function setBranch(branch) {
-    if (!branch || branch === root.activeBranch) return
+    if (!root.isValidSlug(branch) || branch === root.activeBranch) return
     root.activeBranch = branch
     root.branchName = branch
     root.persistSettings({ branch: branch })
+    root.fetchGeneration += 1
     root.refresh()
   }
 
@@ -301,13 +342,30 @@ Panel {
   }
 
   function refresh() {
-    if (fetchProc.running) return
-    var org = String(setting("organization", ""))
-    var database = String(setting("database", ""))
-    var branch = String(root.activeBranch || setting("branch", "main") || "main")
+    if (root.bar && root.bar.sessionLocked) return
+    if (fetchProc.running) {
+      root.pendingRefresh = true
+      return
+    }
+    root.pendingRefresh = false
+    var org = String(setting("organization", "")).trim()
+    var database = String(setting("database", "")).trim()
+    var rawBranch = String(root.activeBranch || setting("branch", "main") || "main").trim()
+    var branch = root.isValidSlug(rawBranch) ? rawBranch : "main"
     if (!org || !database) {
       var pending = !root.settings || Object.keys(root.settings).length === 0
       if (pending) return
+      // Run fetch.py once on startup even when unconfigured so token directory
+      // and legacy temp file hardening still executes.
+      if (!root.startupHardened) {
+        root.startupHardened = true
+        fetchProc.handled = false
+        fetchProc.generation = root.fetchGeneration
+        fetchProc.command = ["python3", "-I", root.fetchScript, "", "", branch, root.metricPeriod]
+        fetchProc.running = true
+        fetchWatchdog.restart()
+        return
+      }
       applyPayload({
         name: database || "PlanetScale",
         tone: "bad",
@@ -327,18 +385,54 @@ Panel {
       })
       return
     }
-    fetchProc.command = ["python3", root.fetchScript, org, database, branch, root.metricPeriod]
+    if (!root.isValidSlug(org) || !root.isValidSlug(database)) {
+      applyPayload({
+        name: root.sanitizeText(database, 80) || "PlanetScale",
+        tone: "bad",
+        tooltip: strings.t("error.missingSettings"),
+        url: "",
+        error: "invalid settings",
+        state: "",
+        flags: "",
+        schemaRecommendations: null,
+        branch: branch,
+        branches: [],
+        deployLines: [],
+        deployItems: [],
+        metrics: [],
+        querySummary: "",
+        queryDetail: ""
+      })
+      return
+    }
+    root.startupHardened = true
+    fetchProc.handled = false
+    fetchProc.generation = root.fetchGeneration
+    fetchProc.command = ["python3", "-I", root.fetchScript, org, database, branch, root.metricPeriod]
     fetchProc.running = true
+    fetchWatchdog.restart()
   }
 
   function applyPayload(data) {
+    if (!Util.isPlainObject(data)) {
+      data = {
+        name: root.sanitizeText(root.setting("database", "PlanetScale"), 80),
+        tone: "bad",
+        tooltip: strings.t("error.badJson"),
+        url: "",
+        error: "bad json",
+        deployLines: [],
+        deployItems: [],
+        metrics: []
+      }
+    }
     if (data.error) {
       if (root.lastGoodTooltip !== "" && data.needsToken !== true) {
         root.staleNote = strings.t("error.stale").arg(root.lastSuccessText)
         return
       }
       root.tone = "bad"
-      root.tooltipText = String(data.tooltip || data.error)
+      root.tooltipText = root.neutralizeMarkup(data.tooltip || data.error, 300)
       root.openUrl = ""
       root.status = data
       root.syncNames(data)
@@ -348,24 +442,28 @@ Panel {
     root.status = data
     root.syncNames(data)
     root.tone = String(data.tone || "ok")
-    root.tooltipText = root.databaseName + (data.state ? " · " + data.state : "")
+    var stateText = root.neutralizeMarkup(data.state, 40)
+    root.tooltipText = root.neutralizeMarkup(root.databaseName, 80) + (stateText ? " · " + stateText : "")
     root.openUrl = root.safeUrl(data.url)
-    root.lastGoodTooltip = String(data.tooltip || "")
+    root.lastGoodTooltip = root.sanitizeText(data.tooltip || "", 500)
     var loc = Qt.locale(Commons.I18n.formatLocale)
     root.lastSuccessText = new Date().toLocaleTimeString(loc, "HH:mm")
     root.staleNote = ""
   }
 
-  function applyRaw(raw) {
+  function applyRaw(raw, generation) {
+    if (generation !== undefined && generation !== root.fetchGeneration) return
     var text = String(raw || "").trim()
     var line = text
     var splitAt = text.lastIndexOf("\n")
     if (splitAt >= 0) line = text.substring(splitAt + 1)
     try {
-      root.applyPayload(JSON.parse(line))
+      var parsed = JSON.parse(line)
+      if (!Util.isPlainObject(parsed)) throw new Error("not an object")
+      root.applyPayload(parsed)
     } catch (e) {
       root.applyPayload({
-        name: root.setting("database", "PlanetScale"),
+        name: root.sanitizeText(root.setting("database", "PlanetScale"), 80),
         tone: "bad",
         tooltip: strings.t("error.badJson"),
         url: "",
@@ -380,27 +478,33 @@ Panel {
   function saveToken() {
     if (saveProc.running) return
     var value = String(tokenField.text || "").trim()
+    tokenField.text = ""
     if (!value) {
       root.tokenNote = strings.t("token.pasteFirst")
       return
     }
     root.tokenNote = strings.t("token.saving")
-    saveProc.environment = { "PS_PLUGIN_TOKEN_VALUE": value }
-    saveProc.command = ["python3", root.fetchScript, "--save-token"]
+    saveProc.handled = false
+    saveProc.secret = value
+    saveProc.stdinEnabled = true
+    saveProc.command = ["python3", "-I", root.fetchScript, "--save-token"]
     saveProc.running = true
+    saveWatchdog.restart()
   }
 
   function applySave(raw) {
-    saveProc.environment = ({})
+    saveProc.secret = ""
     var text = String(raw || "").trim()
     var line = text
     var splitAt = text.lastIndexOf("\n")
     if (splitAt >= 0) line = text.substring(splitAt + 1)
     try {
       var data = JSON.parse(line)
-      root.tokenNote = String(data.message || strings.t("token.saved"))
+      if (!Util.isPlainObject(data)) throw new Error("not an object")
+      var fallback = data.ok === true ? strings.t("token.saved") : strings.t("token.saveError")
+      root.tokenNote = root.sanitizeText(data.message || fallback, 240)
       if (data.ok === true) {
-        tokenField.text = ""
+        root.clearTokenInput()
         root.refresh()
       }
     } catch (e) {
@@ -428,17 +532,37 @@ Panel {
     else root.open()
   }
 
+  onOpenedChanged: {
+    if (!opened) {
+      root.clearTokenInput()
+      root.tokenNote = ""
+    }
+  }
+
+  onNeedsTokenChanged: {
+    if (!needsToken) root.clearTokenInput()
+  }
+
+  Connections {
+    target: root.bar
+    function onSessionLockedChanged() {
+      if (root.bar && root.bar.sessionLocked) root.clearTokenInput()
+    }
+  }
+
   onSettingsChanged: {
     root.pinIds = root.readPinIds()
     root.metricPeriod = root.readPeriod()
-    root.activeBranch = String(setting("branch", "main") || "main")
+    var configuredBranch = String(setting("branch", "main") || "main").trim()
+    root.activeBranch = root.isValidSlug(configuredBranch) ? configuredBranch : "main"
     root.refresh()
   }
 
   Component.onCompleted: {
     root.pinIds = root.readPinIds()
     root.metricPeriod = root.readPeriod()
-    root.activeBranch = String(setting("branch", "main") || "main")
+    var configuredBranch = String(setting("branch", "main") || "main").trim()
+    root.activeBranch = root.isValidSlug(configuredBranch) ? configuredBranch : "main"
   }
 
   Timer {
@@ -448,7 +572,32 @@ Panel {
   }
 
   Timer {
-    interval: Math.max(30, Number(root.setting("refreshIntervalSec", 60))) * 1000
+    id: fetchWatchdog
+    interval: 45000
+    repeat: false
+    onTriggered: {
+      if (fetchProc.running) {
+        fetchProc.running = false
+        root.applyRaw("", fetchProc.generation)
+      }
+    }
+  }
+
+  Timer {
+    id: saveWatchdog
+    interval: 15000
+    repeat: false
+    onTriggered: {
+      if (saveProc.running) {
+        saveProc.secret = ""
+        saveProc.running = false
+        root.tokenNote = strings.t("token.saveError")
+      }
+    }
+  }
+
+  Timer {
+    interval: Math.round(Util.clamp(root.setting("refreshIntervalSec", 60), 30, 3600)) * 1000
     running: !(root.bar && root.bar.sessionLocked)
     repeat: true
     triggeredOnStart: true
@@ -457,18 +606,79 @@ Panel {
 
   Process {
     id: fetchProc
+    property bool handled: false
+    property int generation: 0
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.applyRaw(text)
+      onStreamFinished: {
+        fetchProc.handled = true
+        fetchWatchdog.stop()
+        root.applyRaw(text, fetchProc.generation)
+      }
+    }
+    onRunningChanged: {
+      if (!running) {
+        fetchWatchdog.stop()
+        if (root.pendingRefresh) {
+          root.pendingRefresh = false
+          Qt.callLater(root.refresh)
+        }
+      }
+    }
+    onExited: {
+      fetchWatchdog.stop()
+      if (!handled) root.applyRaw("", generation)
     }
   }
 
   Process {
     id: saveProc
+    property string secret: ""
+    property bool handled: false
+    stdinEnabled: true
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.applySave(text)
+      onStreamFinished: {
+        saveProc.handled = true
+        saveWatchdog.stop()
+        root.applySave(text)
+      }
     }
+    onStarted: {
+      if (stdinEnabled) {
+        write(secret + "\n")
+        secret = ""
+        stdinEnabled = false
+      }
+    }
+    onRunningChanged: {
+      if (!running) {
+        secret = ""
+        saveWatchdog.stop()
+      }
+    }
+    onExited: {
+      secret = ""
+      saveWatchdog.stop()
+      if (!handled) root.tokenNote = strings.t("token.saveError")
+    }
+  }
+
+  Process {
+    id: copyProc
+    property string payload: ""
+    stdinEnabled: true
+    onStarted: {
+      if (stdinEnabled) {
+        write(payload)
+        payload = ""
+        stdinEnabled = false
+      }
+    }
+    onRunningChanged: {
+      if (!running) payload = ""
+    }
+    onExited: payload = ""
   }
 
   KeyboardPanel {
@@ -521,15 +731,15 @@ Panel {
 
           PanelHero {
             width: parent.width
-            title: root.databaseName
+            title: root.neutralizeMarkup(root.databaseName, 80)
             meta: {
-              if (root.staleNote !== "") return root.staleNote
-              var org = String(root.setting("organization", ""))
+              if (root.staleNote !== "") return root.neutralizeMarkup(root.staleNote, 120)
+              var org = root.neutralizeMarkup(root.setting("organization", ""), 80)
               if (root.lastSuccessText !== "" && !root.needsToken)
                 return org !== "" ? org + " · " + root.lastSuccessText : root.lastSuccessText
               return org
             }
-            detail: root.status.state || ""
+            detail: root.neutralizeMarkup(root.status.state || "", 40)
             foreground: root.foreground
             fontFamily: root.fontFamily
 
@@ -604,8 +814,11 @@ Panel {
                   }
 
                   Text {
-                    text: branchPill.modelData
+                    text: root.sanitizeText(branchPill.modelData, 64)
                     textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    maximumLineCount: 1
+                    width: Math.min(implicitWidth, Style.space(160))
                     color: branchPill.selected ? root.foreground : root.dim
                     font.bold: branchPill.selected
                     font.family: root.fontFamily
@@ -707,6 +920,7 @@ Panel {
               id: tokenField
               width: parent.width
               password: true
+              maximumLength: 400
               placeholderText: strings.t("token.placeholder")
               foreground: root.foreground
               font.family: root.fontFamily
@@ -987,8 +1201,11 @@ Panel {
                     id: deployState
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
-                    text: deployRow.modelData.state || ""
+                    width: Math.min(implicitWidth, Style.space(110))
+                    text: root.sanitizeText(deployRow.modelData.state || "", 40)
                     textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    maximumLineCount: 1
                     color: root.dim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
@@ -1302,9 +1519,11 @@ Panel {
     readonly property int pointCount: {
       var series = chart && chart.series ? chart.series : []
       var count = 0
-      for (var i = 0; i < series.length; i++) {
+      var maxSeries = Math.min(series.length, 8)
+      for (var i = 0; i < maxSeries; i++) {
         var points = series[i] && series[i].points ? series[i].points : []
-        if (points.length > count) count = points.length
+        var len = Math.min(points.length, 128)
+        if (len > count) count = len
       }
       return count
     }
@@ -1312,9 +1531,11 @@ Panel {
     readonly property real peakValue: {
       var series = chart && chart.series ? chart.series : []
       var maxValue = 0
-      for (var s = 0; s < series.length; s++) {
+      var maxSeries = Math.min(series.length, 8)
+      for (var s = 0; s < maxSeries; s++) {
         var points = series[s].points || []
-        for (var i = 0; i < points.length; i++) {
+        var len = Math.min(points.length, 128)
+        for (var i = 0; i < len; i++) {
           var v = sample(points[i])
           if (!isNaN(v) && v > maxValue) maxValue = v
         }
@@ -1333,7 +1554,7 @@ Panel {
     function sample(value) {
       if (value === null || value === undefined || value === "") return NaN
       var number = Number(value)
-      return isNaN(number) ? NaN : number
+      return (isFinite(number) && number >= 0) ? number : NaN
     }
 
     function xAt(index, count) {
@@ -1362,7 +1583,8 @@ Panel {
       var maxValue = plot.peakValue > 0 ? plot.peakValue : 1
 
       function yAt(value) {
-        return height - 3 - (value / maxValue) * (height - 6)
+        var rawY = height - 3 - (value / maxValue) * (height - 6)
+        return Math.max(2, Math.min(height - 2, rawY))
       }
 
       // Subtle horizontal guide lines

@@ -23,10 +23,12 @@ BarWidget {
   readonly property string pinText: panelItem ? panelItem.barPinText : ""
   readonly property real iconSlot: Style.bar.iconSlot
   readonly property real pinGap: Style.space(4)
+  readonly property real maxPinWidth: Style.space(180)
+  readonly property real pinWidth: pinText !== "" ? Math.min(pinLabel.implicitWidth, maxPinWidth) : 0
   // Painted width of the logo slot plus the pinned metric. The bar slot, the
   // click target, and the open-panel underline all follow this, so the metric
   // is not drawn in the margin past an icon-sized module.
-  readonly property real contentWidth: iconSlot + (pinText !== "" ? pinGap + pinLabel.implicitWidth : 0)
+  readonly property real contentWidth: iconSlot + (pinText !== "" ? pinGap + pinWidth : 0)
 
   function open() { if (panelItem) panelItem.open() }
   function close() { if (panelItem) panelItem.close() }
@@ -119,8 +121,11 @@ BarWidget {
         id: pinLabel
         visible: root.pinText !== ""
         anchors.verticalCenter: parent.verticalCenter
+        width: root.pinWidth
         text: root.pinText
         textFormat: Text.PlainText
+        elide: Text.ElideRight
+        maximumLineCount: 1
         color: root.logoColor
         font.family: root.bar ? root.bar.fontFamily : Style.font.family
         font.pixelSize: Style.font.bodySmall

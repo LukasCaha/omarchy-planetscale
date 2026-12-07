@@ -376,12 +376,10 @@ class PresenceTests(unittest.TestCase):
                 fetch.save_token(path, "not a token")
             self.assertEqual(path.read_text(encoding="utf-8"), secret + "\n")
             os.environ["PS_PLUGIN_TOKEN_FILE"] = str(path)
-            os.environ["PS_PLUGIN_TOKEN_VALUE"] = secret
             try:
-                raw = self._capture_main(["fetch.py", "--save-token"])
+                raw = self._capture_main(["fetch.py", "--save-token"], stdin_text=secret + "\n")
             finally:
                 os.environ.pop("PS_PLUGIN_TOKEN_FILE", None)
-                os.environ.pop("PS_PLUGIN_TOKEN_VALUE", None)
         self.assertNotIn("super-secret-value", raw)
         self.assertTrue(json.loads(raw)["ok"])
 
@@ -452,15 +450,15 @@ class PresenceTests(unittest.TestCase):
                 self.assertTrue(second["needsToken"])
                 self.assertIn("rotate", second["error"].lower())
                 # Saving a rotated token removes the legacy temp file and restores access.
-                os.environ["PS_PLUGIN_TOKEN_VALUE"] = "id2:rotated-secret"
-                saved = json.loads(self._capture_main(["fetch.py", "--save-token"]))
+                saved = json.loads(
+                    self._capture_main(["fetch.py", "--save-token"], stdin_text="id2:rotated-secret\n")
+                )
                 self.assertTrue(saved["ok"])
                 self.assertFalse(legacy.exists())
                 self.assertEqual(fetch.load_token(token_path), "id2:rotated-secret")
             finally:
                 fetch.TOKEN_PATH = original
                 os.environ.pop("PS_PLUGIN_TOKEN_FILE", None)
-                os.environ.pop("PS_PLUGIN_TOKEN_VALUE", None)
 
     def test_startup_restricts_default_dir_even_without_legacy_temp(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -719,18 +717,20 @@ class PresenceTests(unittest.TestCase):
             self.assertFalse(stale.exists())
             self.assertTrue(fresh.exists())
 
-    def test_save_token_reads_from_stdin(self):
-        from io import StringIO
+    def test_save_token_reads_from_stdin_and_ignores_env_var(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "bar-token"
             os.environ["PS_PLUGIN_TOKEN_FILE"] = str(path)
-            original_stdin = sys.stdin
-            sys.stdin = StringIO("stdin-id:stdin-secret\n")
+            os.environ["PS_PLUGIN_TOKEN_VALUE"] = "env-id:env-secret"
             try:
-                raw = self._capture_main(["fetch.py", "--save-token"])
+                # Empty stdin must not fall back to PS_PLUGIN_TOKEN_VALUE
+                rejected = json.loads(self._capture_main(["fetch.py", "--save-token"], stdin_text=""))
+                self.assertFalse(rejected["ok"])
+                self.assertFalse(path.exists())
+                raw = self._capture_main(["fetch.py", "--save-token"], stdin_text="stdin-id:stdin-secret\n")
             finally:
-                sys.stdin = original_stdin
                 os.environ.pop("PS_PLUGIN_TOKEN_FILE", None)
+                os.environ.pop("PS_PLUGIN_TOKEN_VALUE", None)
             self.assertTrue(json.loads(raw)["ok"])
             self.assertNotIn("stdin-secret", raw)
             self.assertEqual(fetch.load_token(path), "stdin-id:stdin-secret")
@@ -746,15 +746,19 @@ class PresenceTests(unittest.TestCase):
         self.assertTrue(payload["needsToken"])
         self.assertIn("No service token", payload["error"])
 
-    def _capture_main(self, argv):
+    def _capture_main(self, argv, stdin_text=None):
         from io import StringIO
-        original = sys.stdout
+        original_stdout = sys.stdout
+        original_stdin = sys.stdin
         buffer = StringIO()
         sys.stdout = buffer
+        if stdin_text is not None:
+            sys.stdin = StringIO(stdin_text)
         try:
             fetch.main(argv)
         finally:
-            sys.stdout = original
+            sys.stdout = original_stdout
+            sys.stdin = original_stdin
         return buffer.getvalue()
 
     def test_unauthorized(self):
@@ -812,6 +816,34 @@ class PresenceTests(unittest.TestCase):
             "main",
         )
         self.assertEqual(failed["tone"], "bad")
+
+
+class QmlSafetyTests(unittest.TestCase):
+    def test_every_qml_text_uses_plain_text(self):
+        repo = Path(__file__).resolve().parent
+        for name in ("widget.qml", "StatusPanel.qml"):
+            source = (repo / name).read_text(encoding="utf-8")
+            lines = source.splitlines()
+            for index, line in enumerate(lines):
+                stripped = line.strip()
+                if stripped == "Text {" or stripped.endswith(" Text {"):
+                    block = "\n".join(lines[index : index + 18])
+                    self.assertIn(
+                        "textFormat: Text.PlainText",
+                        block,
+                        f"Missing textFormat: Text.PlainText in {name}:{index + 1}",
+                    )
+
+    def test_qml_uses_isolated_python_stdin_and_no_env_secret_or_shell(self):
+        repo = Path(__file__).resolve().parent
+        panel = (repo / "StatusPanel.qml").read_text(encoding="utf-8")
+        self.assertNotIn("PS_PLUGIN_TOKEN_VALUE", panel)
+        self.assertNotIn("bar.run(", panel)
+        self.assertIn('["python3", "-I", root.fetchScript, "--save-token"]', panel)
+        self.assertIn('["python3", "-I", root.fetchScript, org, database, branch, root.metricPeriod]', panel)
+        self.assertIn("neutralizeMarkup(", panel)
+        self.assertIn("app\\.planetscale\\.com", panel)
+        self.assertIn("Util.clamp(", panel)
 
 
 if __name__ == "__main__":
