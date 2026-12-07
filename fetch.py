@@ -2,9 +2,13 @@
 """Print one JSON line describing a PlanetScale database for the bar plugin."""
 
 import errno
+import http.client
 import json
+import math
 import os
+import re
 import secrets
+import ssl
 import stat
 import sys
 import time
@@ -19,6 +23,14 @@ SQL_LIMIT = 80
 DEPLOY_LIMIT = 5
 TOKEN_LIMIT = 400
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_URL_LENGTH = 2048
+MAX_DISPLAY_TEXT = 120
+ALLOWED_WEB_HOST = "app.planetscale.com"
+REQUEST_TIMEOUT_SEC = 20.0
+COLLECT_DEADLINE_SEC = 40.0
+STALE_TEMP_MAX_AGE_SEC = 60.0
+SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+BIDI_AND_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
 POSTGRES_METRICS = [
     "planetscale_pods_cpu_util_percentages",
@@ -81,8 +93,103 @@ class ApiError(Exception):
 
 
 def emit(payload):
-    json.dump(payload, sys.stdout, ensure_ascii=False)
+    json.dump(payload, sys.stdout, ensure_ascii=False, allow_nan=False)
     sys.stdout.write("\n")
+
+
+def _as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value):
+    return value if isinstance(value, list) else []
+
+
+def _finite_float(value):
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _non_negative_int(value):
+    number = _finite_float(value)
+    if number is None or number < 0:
+        return 0
+    return int(number)
+
+
+def _positive_interval(payload):
+    interval = _finite_float(_as_dict(payload).get("interval"))
+    if interval is None or interval <= 0:
+        return 60.0
+    return interval
+
+
+def _sanitize_text(text, limit=MAX_DISPLAY_TEXT):
+    cleaned = BIDI_AND_CTRL_RE.sub(" ", str(text or ""))
+    compact = " ".join(cleaned.split())
+    if not compact:
+        return ""
+    if len(compact) <= limit:
+        return compact
+    return compact[: limit - 1] + "…"
+
+
+def _is_valid_slug(value):
+    text = str(value or "").strip()
+    if not text or text in (".", ".."):
+        return False
+    return bool(SLUG_RE.fullmatch(text))
+
+
+def _validate_slug(value, label):
+    text = str(value or "").strip()
+    if not _is_valid_slug(text):
+        raise ConfigError(f"Invalid {label}.")
+    return text
+
+
+def safe_planetscale_url(url):
+    text = str(url or "")
+    if not text or len(text) > MAX_URL_LENGTH:
+        return ""
+    if BIDI_AND_CTRL_RE.search(text):
+        return ""
+    if any(ch.isspace() or ch in "'\"`;\\" for ch in text):
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return ""
+    if parts.scheme != "https":
+        return ""
+    if parts.username is not None or parts.password is not None:
+        return ""
+    if (parts.hostname or "").lower() != ALLOWED_WEB_HOST:
+        return ""
+    if port not in (None, 443):
+        return ""
+    if parts.path and not parts.path.startswith("/"):
+        return ""
+    return text
+
+
+def _validate_token_line(line, error_message):
+    if not line or len(line) > TOKEN_LIMIT:
+        raise ConfigError(error_message)
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in line):
+        raise ConfigError(error_message)
+    token_id, separator, secret = line.partition(":")
+    if not separator or not token_id or not secret:
+        raise ConfigError(error_message)
+    return line
 
 
 def error_payload(message, name, needs_token=False):
@@ -125,6 +232,62 @@ def _resolve_token_path(raw=None):
     return Path(normalized)
 
 
+def _open_subpath_nofollow(base_dir, parts, create=False):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    try:
+        cur_fd = os.open(base_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ConfigError(f"Cannot access {base_dir}: {exc.strerror or exc}") from None
+    traversed = Path(base_dir)
+    for index, (part, mode) in enumerate(parts):
+        traversed = traversed / part
+        is_last = index == len(parts) - 1
+        try:
+            next_fd = os.open(part, flags, dir_fd=cur_fd)
+        except FileNotFoundError:
+            if not create:
+                os.close(cur_fd)
+                return None
+            try:
+                os.mkdir(part, mode, dir_fd=cur_fd)
+                next_fd = os.open(part, flags, dir_fd=cur_fd)
+            except FileExistsError:
+                try:
+                    next_fd = os.open(part, flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    os.close(cur_fd)
+                    if exc.errno == errno.ELOOP:
+                        raise ConfigError(f"{traversed} must not be a symlink.") from None
+                    raise ConfigError(f"Cannot access {traversed}: {exc.strerror or exc}") from None
+            except OSError as exc:
+                os.close(cur_fd)
+                raise ConfigError(f"Cannot create {traversed}: {exc.strerror or exc}") from None
+        except OSError as exc:
+            os.close(cur_fd)
+            if exc.errno == errno.ELOOP:
+                raise ConfigError(f"{traversed} must not be a symlink.") from None
+            raise ConfigError(f"Cannot access {traversed}: {exc.strerror or exc}") from None
+        os.close(cur_fd)
+        cur_fd = next_fd
+        try:
+            st = os.fstat(cur_fd)
+            if st.st_uid != os.getuid():
+                os.close(cur_fd)
+                raise ConfigError(f"{traversed} is not owned by the current user.")
+            if is_last and (stat.S_IMODE(st.st_mode) & 0o077):
+                os.fchmod(cur_fd, 0o700)
+        except ConfigError:
+            raise
+        except OSError as exc:
+            os.close(cur_fd)
+            raise ConfigError(
+                f"Cannot restrict permissions on {traversed}: {exc.strerror or exc}"
+            ) from None
+    return cur_fd
+
+
 def _open_token_dir(path, create=False):
     raw_name = path.name
     if not raw_name or raw_name in (".", ".."):
@@ -132,6 +295,13 @@ def _open_token_dir(path, create=False):
     parent = Path(os.path.abspath(os.path.expanduser(str(path.parent))))
     default_parent = Path(os.path.abspath(os.path.expanduser(str(TOKEN_PATH.parent))))
     is_default = parent == default_parent
+    home_default = Path(os.path.abspath(str(Path.home() / ".config" / "planetscale")))
+    if is_default and parent == home_default:
+        return _open_subpath_nofollow(
+            Path(os.path.abspath(str(Path.home()))),
+            [(".config", 0o755), ("planetscale", 0o700)],
+            create=create,
+        )
     if create:
         try:
             parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -162,6 +332,54 @@ def _open_token_dir(path, create=False):
             f"Cannot restrict permissions on {parent}: {exc.strerror or exc}"
         ) from None
     return dir_fd
+
+
+def _cleanup_stale_temps(dir_fd, path, max_age=STALE_TEMP_MAX_AGE_SEC, now=None):
+    pattern = re.compile(r"^\." + re.escape(path.name) + r"\.[0-9a-f]{16}$")
+    current_time = time.time() if now is None else now
+    try:
+        entries = os.listdir(dir_fd)
+    except OSError:
+        return
+    open_flags = (
+        os.O_RDONLY
+        | os.O_NOFOLLOW
+        | os.O_NONBLOCK
+        | os.O_CLOEXEC
+        | getattr(os, "O_NOCTTY", 0)
+    )
+    uid = os.getuid()
+    for entry in entries:
+        if not pattern.fullmatch(entry):
+            continue
+        try:
+            st = os.lstat(entry, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != uid
+            or st.st_nlink != 1
+            or (current_time - st.st_mtime) < max_age
+        ):
+            continue
+        try:
+            fd = os.open(entry, open_flags, dir_fd=dir_fd)
+        except OSError:
+            continue
+        try:
+            fd_stat = os.fstat(fd)
+            if (
+                stat.S_ISREG(fd_stat.st_mode)
+                and fd_stat.st_uid == uid
+                and fd_stat.st_nlink == 1
+                and (fd_stat.st_dev, fd_stat.st_ino) == (st.st_dev, st.st_ino)
+            ):
+                os.unlink(entry, dir_fd=dir_fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
 
 
 def _check_legacy_temp(dir_fd, path, remove=False):
@@ -282,6 +500,7 @@ def harden_token_storage(path):
     if dir_fd is None:
         return
     try:
+        _cleanup_stale_temps(dir_fd, path)
         _check_legacy_temp(dir_fd, path, remove=False)
     finally:
         os.close(dir_fd)
@@ -292,6 +511,7 @@ def load_token(path):
     if dir_fd is None:
         raise ConfigError("No service token yet.")
     try:
+        _cleanup_stale_temps(dir_fd, path)
         _check_legacy_temp(dir_fd, path, remove=False)
         try:
             fd = os.open(
@@ -337,16 +557,67 @@ def load_token(path):
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise ConfigError(f"{path} must be one line: TOKEN_ID:TOKEN") from None
-    line = text.strip()
-    if len(line) > TOKEN_LIMIT or any(character.isspace() for character in line):
-        raise ConfigError(f"{path} must be one line: TOKEN_ID:TOKEN")
-    token_id, separator, secret = line.partition(":")
-    if not separator or not token_id or not secret:
-        raise ConfigError(f"{path} must be one line: TOKEN_ID:TOKEN")
-    return line
+    return _validate_token_line(text.strip(), f"{path} must be one line: TOKEN_ID:TOKEN")
 
 
-def request(token, path, query=None, body=None):
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _build_opener():
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(),
+        urllib.request.HTTPSHandler(context=context),
+        _NoRedirectHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        urllib.request.UnknownHandler(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+_OPENER = _build_opener()
+
+
+def _reject_non_finite(constant):
+    raise ValueError(f"Non-finite JSON constant: {constant}")
+
+
+def _read_bounded(response, deadline, path):
+    chunks = []
+    total = 0
+    while True:
+        if time.monotonic() > deadline:
+            raise ApiError(0, "Request timed out", path)
+        chunk = response.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_RESPONSE_BYTES:
+            raise ApiError(0, "Response too large", path)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def request(token, path, query=None, body=None, deadline=None):
+    _validate_token_line(str(token or ""), "Invalid service token.")
+    now = time.monotonic()
+    req_deadline = now + REQUEST_TIMEOUT_SEC
+    if deadline is not None:
+        req_deadline = min(req_deadline, deadline)
+    remaining = req_deadline - now
+    if remaining <= 0:
+        raise ApiError(0, "Request timed out", path)
     url = API + path
     if query:
         url += "?" + urllib.parse.urlencode(query, doseq=True)
@@ -357,21 +628,43 @@ def request(token, path, query=None, body=None):
     }
     data = None
     if body is not None:
-        data = json.dumps(body).encode("utf-8")
+        data = json.dumps(body, allow_nan=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=20) as response:
-            raw = response.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_RESPONSE_BYTES:
-                raise ApiError(0, "Response too large", path)
+        with _OPENER.open(req, timeout=remaining) as response:
+            raw = _read_bounded(response, req_deadline, path)
             text = raw.decode("utf-8")
-            return json.loads(text) if text else {}
+            if not text:
+                return {}
+            parsed = json.loads(text, parse_constant=_reject_non_finite)
+            if not isinstance(parsed, dict):
+                raise ApiError(0, "Unexpected response format", path)
+            return parsed
+    except ApiError:
+        raise
     except urllib.error.HTTPError as exc:
-        body = exc.read(65536).decode("utf-8", "replace")
-        raise ApiError(exc.code, body, path) from None
+        try:
+            body_text = exc.read(65536).decode("utf-8", "replace")
+        except (OSError, http.client.HTTPException):
+            body_text = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        raise ApiError(exc.code, body_text, path) from None
     except urllib.error.URLError as exc:
         raise ApiError(0, str(exc.reason), path) from None
+    except (
+        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+    ):
+        raise ApiError(0, "Invalid or interrupted response", path) from None
 
 
 def database_error(status):
@@ -391,9 +684,9 @@ def _unsupported(status, body):
     return "not supported" in text or "not available" in text
 
 
-def section(token, path, query=None):
+def section(token, path, query=None, deadline=None):
     try:
-        return {"ok": True, "status": 200, "data": request(token, path, query)}
+        return {"ok": True, "status": 200, "data": request(token, path, query, deadline=deadline)}
     except ApiError as exc:
         return {
             "ok": False,
@@ -405,40 +698,50 @@ def section(token, path, query=None):
 
 def _branch_metrics(org, database, branch, suffix):
     return (
-        f"/organizations/{urllib.parse.quote(org)}"
-        f"/databases/{urllib.parse.quote(database)}"
-        f"/branches/{urllib.parse.quote(branch)}/metrics/{suffix}"
+        f"/organizations/{urllib.parse.quote(org, safe='')}"
+        f"/databases/{urllib.parse.quote(database, safe='')}"
+        f"/branches/{urllib.parse.quote(branch, safe='')}/metrics/{suffix}"
     )
 
 
 def _latest_sum(payload, name):
     total = None
-    for series in (payload or {}).get("series") or []:
-        if series.get("metric") != name:
+    for series in _as_list(_as_dict(payload).get("series")):
+        item = _as_dict(series)
+        if item.get("metric") != name:
             continue
-        points = series.get("points") or []
-        if not points or len(points[-1]) < 2 or points[-1][1] is None:
+        points = _as_list(item.get("points"))
+        if not points:
             continue
-        total = (total or 0) + points[-1][1]
+        last = points[-1]
+        if not isinstance(last, (list, tuple)) or len(last) < 2:
+            continue
+        value = _finite_float(last[1])
+        if value is None:
+            continue
+        total = (total or 0.0) + value
     return total
 
 
-def fetch_metrics(token, org, database, branch, period):
+def fetch_metrics(token, org, database, branch, period, deadline=None):
     period = normalize_period(period)
     instant = section(
         token,
         _branch_metrics(org, database, branch, "instant"),
         {"metrics[]": POSTGRES_METRICS},
+        deadline=deadline,
     )
     tablets_now = section(
         token,
         _branch_metrics(org, database, branch, "tablets-instant"),
         {"metrics[]": VITESS_TABLET_METRICS},
+        deadline=deadline,
     )
     tablets = section(
         token,
         _branch_metrics(org, database, branch, "tablets"),
         {"metrics[]": list(TABLET_SERIES), "period": period},
+        deadline=deadline,
     )
     merged = []
     ok = False
@@ -449,7 +752,7 @@ def fetch_metrics(token, org, database, branch, period):
     for part in (instant, tablets_now):
         if part["ok"]:
             ok = True
-            merged.extend(part["data"].get("metrics") or [])
+            merged.extend(_as_list(_as_dict(part.get("data")).get("metrics")))
         elif status is None and not part.get("unsupported"):
             status = part["status"]
     data = {"metrics": merged}
@@ -466,7 +769,16 @@ def fetch_metrics(token, org, database, branch, period):
 
 
 def _values(metric):
-    return [item for item in (metric or {}).get("values") or [] if "value" in item]
+    out = []
+    for item in _as_list(_as_dict(metric).get("values")):
+        entry = _as_dict(item)
+        if "value" not in entry:
+            continue
+        number = _finite_float(entry.get("value"))
+        if number is None:
+            continue
+        out.append({"value": number, "role": entry.get("role")})
+    return out
 
 
 def _preferred(values):
@@ -478,10 +790,11 @@ def _preferred(values):
 
 def _metric_map(payload):
     found = {}
-    for metric in (payload or {}).get("metrics") or []:
-        name = metric.get("metric")
-        if name and name not in found:
-            found[name] = metric
+    for metric in _as_list(_as_dict(payload).get("metrics")):
+        item = _as_dict(metric)
+        name = item.get("metric")
+        if isinstance(name, str) and name and name not in found:
+            found[name] = item
     return found
 
 
@@ -492,9 +805,10 @@ def _average(numbers):
 
 
 def _format_number(value, suffix):
-    if value is None:
+    number = _finite_float(value)
+    if number is None:
         return "unavailable"
-    rounded = round(value, 1)
+    rounded = round(number, 1)
     if abs(rounded - round(rounded)) < 0.05:
         text = str(int(round(rounded)))
     else:
@@ -520,7 +834,9 @@ def _connection_count(found):
 
 
 def _format_bytes(value):
-    number = float(value)
+    number = _finite_float(value)
+    if number is None:
+        return "unavailable"
     units = ["B", "KiB", "MiB", "GiB", "TiB"]
     for unit in units:
         if abs(number) < 1024 or unit == units[-1]:
@@ -628,26 +944,22 @@ def branch_metric_rows(metrics_section):
 
 
 def _one_line(text, limit=SQL_LIMIT):
-    compact = " ".join(str(text or "").split())
-    if not compact:
-        return ""
-    if len(compact) <= limit:
-        return compact
-    return compact[: limit - 1] + "…"
+    return _sanitize_text(text, limit=limit)
 
 
 def deploy_items(deploys):
+    deploys = _as_dict(deploys)
     if not deploys.get("ok"):
         return []
-    items = list((deploys["data"] or {}).get("data") or [])
+    items = _as_list(_as_dict(deploys.get("data")).get("data"))
     out = []
-    for item in items[:DEPLOY_LIMIT]:
-        number = item.get("number")
-        branch = str(item.get("branch") or "")
-        state = str(item.get("deployment_state") or item.get("state") or "")
-        url = str(item.get("html_url") or "")
-        if not url.startswith("https://"):
-            url = ""
+    for raw_item in items[:DEPLOY_LIMIT]:
+        item = _as_dict(raw_item)
+        raw_number = item.get("number")
+        number = raw_number if isinstance(raw_number, int) and not isinstance(raw_number, bool) else None
+        branch = _sanitize_text(item.get("branch"), 80)
+        state = _sanitize_text(item.get("deployment_state") or item.get("state"), 40)
+        url = safe_planetscale_url(item.get("html_url"))
         tone = "bad" if state in DEPLOY_ERRORS else ("warn" if state in IN_PROGRESS else "ok")
         label = f"#{number}" if number is not None else "Deploy"
         if branch:
@@ -664,26 +976,30 @@ def deploy_items(deploys):
 
 
 def deploy_lines(deploys):
-    if not deploys["ok"] and deploys.get("unsupported"):
+    deploys = _as_dict(deploys)
+    if not deploys.get("ok") and deploys.get("unsupported"):
         return ["Deploys", "Schema deploys are not available for this database"]
-    if not deploys["ok"]:
-        status = deploys["status"] or "error"
+    if not deploys.get("ok"):
+        status = deploys.get("status") or "error"
         return ["Deploys", f"Unavailable (HTTP {status})"]
-    items = list((deploys["data"] or {}).get("data") or [])
+    data = _as_dict(deploys.get("data"))
+    items = _as_list(data.get("data"))
     if not items:
         return ["Deploys", "None open"]
     lines = ["Deploys"]
     shown = items[:DEPLOY_LIMIT]
-    for item in shown:
-        number = item.get("number")
+    for raw_item in shown:
+        item = _as_dict(raw_item)
+        raw_number = item.get("number")
+        number = raw_number if isinstance(raw_number, int) and not isinstance(raw_number, bool) else None
         label = f"#{number}" if number is not None else "request"
-        source = item.get("branch") or "?"
-        target = item.get("into_branch") or "?"
-        state = str(item.get("deployment_state") or item.get("state") or "open").replace("_", " ")
+        source = _sanitize_text(item.get("branch"), 80) or "?"
+        target = _sanitize_text(item.get("into_branch"), 80) or "?"
+        state = _sanitize_text(item.get("deployment_state") or item.get("state") or "open", 40).replace("_", " ")
         lines.append(f"{label} {source} → {target} · {state}")
     extra = len(items) - len(shown)
-    total = (deploys["data"] or {}).get("total_count")
-    if isinstance(total, int) and total > len(items):
+    total = data.get("total_count")
+    if isinstance(total, int) and not isinstance(total, bool) and total > len(items):
         extra = total - len(shown)
     if extra > 0:
         lines.append(f"and {extra} more")
@@ -691,9 +1007,9 @@ def deploy_lines(deploys):
 
 
 def format_latency(value):
-    if value is None or value == "":
+    ms = _finite_float(value)
+    if ms is None:
         return ""
-    ms = float(value)
     if ms >= 1000:
         seconds = ms / 1000
         if seconds >= 10:
@@ -710,7 +1026,9 @@ def format_latency(value):
 
 
 def format_count(value):
-    number = float(value)
+    number = _finite_float(value)
+    if number is None:
+        return "0"
     if abs(number - round(number)) < 0.05:
         return str(int(round(number)))
     return f"{number:.1f}"
@@ -744,35 +1062,43 @@ def normalize_period(value):
 
 def _finished_points(points, interval, now=None):
     usable = []
-    for point in points or []:
-        if not isinstance(point, (list, tuple)) or len(point) < 2 or point[1] is None:
+    for point in _as_list(points):
+        if not isinstance(point, (list, tuple)) or len(point) < 2:
             continue
-        usable.append((point[0], float(point[1])))
+        stamp = _finite_float(point[0])
+        val = _finite_float(point[1])
+        if stamp is None or val is None:
+            continue
+        usable.append((stamp, val))
     if not usable:
         return []
     current = time.time() if now is None else now
-    step = interval or 60
+    step = interval if (isinstance(interval, (int, float)) and math.isfinite(interval) and interval > 0) else 60.0
     if len(usable) >= 2 and usable[-1][0] + step > current + 1:
         return usable[:-1]
     return usable
 
 
 def _combined_metric(payload, name, interval, aggregate, now=None):
+    step = interval if (isinstance(interval, (int, float)) and math.isfinite(interval) and interval > 0) else 60.0
+    series_list = _as_list(_as_dict(payload).get("series"))
     if aggregate == "rate":
         buckets = {}
-        for series in (payload or {}).get("series") or []:
+        for raw_series in series_list:
+            series = _as_dict(raw_series)
             if series.get("metric") != name:
                 continue
-            for stamp, value in _finished_points(series.get("points"), interval, now):
-                buckets[stamp] = buckets.get(stamp, 0) + value
-        if not buckets or interval <= 0:
+            for stamp, value in _finished_points(series.get("points"), step, now):
+                buckets[stamp] = buckets.get(stamp, 0.0) + value
+        if not buckets:
             return None
-        return sum(buckets.values()) / (len(buckets) * interval)
+        return sum(buckets.values()) / (len(buckets) * step)
     means = []
-    for series in (payload or {}).get("series") or []:
+    for raw_series in series_list:
+        series = _as_dict(raw_series)
         if series.get("metric") != name:
             continue
-        points = _finished_points(series.get("points"), interval, now)
+        points = _finished_points(series.get("points"), step, now)
         if points:
             means.append(sum(value for _stamp, value in points) / len(points))
     if not means:
@@ -781,7 +1107,7 @@ def _combined_metric(payload, name, interval, aggregate, now=None):
 
 
 def window_gauges(payload, now=None):
-    interval = (payload or {}).get("interval") or 60
+    interval = _positive_interval(payload)
     gauges = []
     for name, role in (
         ("primary_cpu_usage", "primary"),
@@ -796,21 +1122,25 @@ def window_gauges(payload, now=None):
 
 
 def _rate_text(value):
-    if value >= 10:
-        return str(int(round(value)))
-    if value >= 1:
-        return f"{value:.1f}".rstrip("0").rstrip(".")
-    return f"{value:.2f}".rstrip("0").rstrip(".")
+    number = _finite_float(value)
+    if number is None:
+        return "0"
+    if number >= 10:
+        return str(int(round(number)))
+    if number >= 1:
+        return f"{number:.1f}".rstrip("0").rstrip(".")
+    return f"{number:.2f}".rstrip("0").rstrip(".")
 
 
 def collective_rows(section):
+    section = _as_dict(section)
     if not section:
         return []
     if not section.get("ok"):
         status = section.get("status") or "error"
         return [_number("p99", "insights", "p99", f"unavailable (HTTP {status})")]
-    payload = section.get("data") or {}
-    interval = payload.get("interval") or 60
+    payload = _as_dict(section.get("data"))
+    interval = _positive_interval(payload)
     rows = []
     for key, name, label in COLLECTIVE_LATENCY:
         value = _combined_metric(payload, name, interval, "mean")
@@ -836,31 +1166,34 @@ def collective_rows(section):
 
 
 def query_report(insights):
-    if not insights["ok"]:
-        status = insights["status"] or "error"
+    insights = _as_dict(insights)
+    if not insights.get("ok"):
+        status = insights.get("status") or "error"
         summary = f"unavailable (HTTP {status})"
         return {"summary": summary, "detail": "", "row": _number("errors", "queries", "Errors", summary)}
-    rows = [
-        row for row in ((insights["data"] or {}).get("data") or [])
-        if (row.get("error_count") or 0) > 0
-    ]
+    rows = []
+    for raw_row in _as_list(_as_dict(insights.get("data")).get("data")):
+        row = _as_dict(raw_row)
+        count = _non_negative_int(row.get("error_count"))
+        if count > 0:
+            rows.append((count, row))
     if not rows:
         return {
             "summary": "none",
             "detail": "",
             "row": _number("errors", "queries", "Errors", "none", "errors 0"),
         }
-    worst = max(rows, key=lambda row: row.get("error_count") or 0)
+    worst_count, worst = max(rows, key=lambda pair: pair[0])
     noun = "fingerprint" if len(rows) == 1 else "fingerprints"
     sql = _one_line(worst.get("normalized_sql") or worst.get("fingerprint") or "")
     summary = f"{len(rows)} {noun}"
     detail = ""
     if sql:
-        detail = f"{int(worst.get('error_count') or 0)} errors · {sql}"
+        detail = f"{worst_count} errors · {sql}"
     return {
         "summary": summary,
         "detail": detail,
-        "errorCount": int(worst.get("error_count") or 0),
+        "errorCount": worst_count,
         "errorSql": _one_line(worst.get("normalized_sql") or worst.get("fingerprint") or "", 400),
         "fingerprints": len(rows),
         "row": _number("errors", "queries", "Errors", summary, f"errors {len(rows)}"),
@@ -868,7 +1201,8 @@ def query_report(insights):
 
 
 def state_lines(database):
-    state = database.get("state") or "unknown"
+    database = _as_dict(database)
+    state = _sanitize_text(database.get("state"), 40) or "unknown"
     lines = [f"State: {state}"]
     flags = []
     if database.get("resizing"):
@@ -882,13 +1216,15 @@ def state_lines(database):
     lines.append(", ".join(flags) if flags else "No resize or config change")
     if "open_schema_recommendations_count" in database:
         lines.append(
-            f"Schema recommendations: {int(database.get('open_schema_recommendations_count') or 0)}"
+            f"Schema recommendations: {_non_negative_int(database.get('open_schema_recommendations_count'))}"
         )
     return lines
 
 
 def tone_for(database, deploys):
-    state = str(database.get("state") or "")
+    database = _as_dict(database)
+    deploys = _as_dict(deploys)
+    state = _sanitize_text(database.get("state"), 40)
     busy = state in WARN_STATES or any(
         database.get(key)
         for key in ("resizing", "resize_queued", "config_changing", "config_change_queued")
@@ -896,8 +1232,9 @@ def tone_for(database, deploys):
     deploy_error = False
     deploy_busy = False
     if deploys.get("ok"):
-        for item in (deploys["data"] or {}).get("data") or []:
-            deployment = str(item.get("deployment_state") or "")
+        for raw_item in _as_list(_as_dict(deploys.get("data")).get("data")):
+            item = _as_dict(raw_item)
+            deployment = _sanitize_text(item.get("deployment_state"), 40)
             if deployment in DEPLOY_ERRORS:
                 deploy_error = True
             if deployment in IN_PROGRESS:
@@ -917,7 +1254,8 @@ CHART_POINTS = 48
 
 def _series_points(payload, name, interval, combine, now=None):
     buckets = {}
-    for series in (payload or {}).get("series") or []:
+    for raw_series in _as_list(_as_dict(payload).get("series")):
+        series = _as_dict(raw_series)
         if series.get("metric") != name:
             continue
         for stamp, value in _finished_points(series.get("points"), interval, now):
@@ -931,7 +1269,9 @@ def _series_points(payload, name, interval, combine, now=None):
 
 
 def _chart_number(value):
-    number = float(value)
+    number = _finite_float(value)
+    if number is None:
+        return None
     if abs(number) >= 100:
         return int(round(number))
     if abs(number) >= 10:
@@ -968,13 +1308,14 @@ def _downsample_stamps(stamps, limit):
 
 
 def _chart(chart_id, label, unit, scale, payload, specs, transform=None, now=None):
+    payload = _as_dict(payload)
     if not payload:
         return None
-    interval = payload.get("interval") or 60
+    interval = _positive_interval(payload)
     raw = []
     for series_id, metric, series_label, combine in specs:
         points = _series_points(payload, metric, interval, combine, now)
-        if transform == "rate" and interval > 0:
+        if transform == "rate":
             points = [(stamp, value / interval) for stamp, value in points]
         if points:
             raw.append((series_id, series_label, points))
@@ -989,10 +1330,11 @@ def _chart(chart_id, label, unit, scale, payload, specs, transform=None, now=Non
         numbers = []
         kept = False
         for value in values:
-            if value is None:
+            rounded = _chart_number(value)
+            if rounded is None:
                 numbers.append(None)
             else:
-                numbers.append(_chart_number(value))
+                numbers.append(rounded)
                 kept = True
         if kept:
             series.append({"id": series_id, "label": series_label, "points": numbers})
@@ -1052,34 +1394,45 @@ def build_charts(query_payload, tablets_payload, now=None):
 
 
 def dashboard_url(database, org, name):
-    html = str(database.get("html_url") or "")
-    if html.startswith("https://"):
+    html = safe_planetscale_url(_as_dict(database).get("html_url"))
+    if html:
         return html
-    return f"https://app.planetscale.com/{urllib.parse.quote(org)}/{urllib.parse.quote(name)}"
+    if not _is_valid_slug(org) or not _is_valid_slug(name):
+        return ""
+    return (
+        f"https://{ALLOWED_WEB_HOST}/"
+        f"{urllib.parse.quote(org, safe='')}/"
+        f"{urllib.parse.quote(name, safe='')}"
+    )
 
 
 def branch_names(branches_section, current_branch):
     names = []
-    if branches_section and branches_section.get("ok"):
-        for item in (branches_section["data"] or {}).get("data") or []:
-            name = str(item.get("name") or "").strip()
-            if name and name not in names:
+    branches_section = _as_dict(branches_section)
+    if branches_section.get("ok"):
+        for raw_item in _as_list(_as_dict(branches_section.get("data")).get("data")):
+            name = str(_as_dict(raw_item).get("name") or "").strip()
+            if _is_valid_slug(name) and name not in names:
                 names.append(name)
-    if current_branch and current_branch not in names:
+    if _is_valid_slug(current_branch) and current_branch not in names:
         names.insert(0, current_branch)
     return names[:16]
 
 
 def compose(database, deploys, metrics, insights, org, branch, query_metrics=None, period=DEFAULT_PERIOD, branches=None):
-    name = str(database.get("name") or "")
+    database = _as_dict(database)
+    metrics = _as_dict(metrics)
+    name = _sanitize_text(database.get("name"), 80)
+    clean_branch = _sanitize_text(branch, 80)
     state = state_lines(database)
     deploy = deploy_lines(deploys)
     structured_deploys = deploy_items(deploys)
     branch_rows = branch_metric_rows(metrics)
-    metric = [f"Branch {branch}"] + [f"{row['label']}: {row['value']}" for row in branch_rows]
+    metric = [f"Branch {clean_branch}"] + [f"{row['label']}: {row['value']}" for row in branch_rows]
     query = query_report(insights)
     collective = collective_rows(query_metrics)
-    query_payload = query_metrics.get("data") if query_metrics and query_metrics.get("ok") else None
+    qm = _as_dict(query_metrics)
+    query_payload = qm.get("data") if qm.get("ok") else None
     tablets_payload = metrics.get("tablets") if isinstance(metrics, dict) else None
     charts = build_charts(query_payload, tablets_payload)
     schema = None
@@ -1112,8 +1465,8 @@ def compose(database, deploys, metrics, insights, org, branch, query_metrics=Non
         "state": state[0].split(": ", 1)[1] if state else "",
         "flags": state[1] if len(state) > 1 else "",
         "schemaRecommendations": schema,
-        "branch": branch,
-        "branches": branch_names(branches, branch),
+        "branch": clean_branch,
+        "branches": branch_names(branches, clean_branch),
         "deployLines": deploy[1:],
         "deployItems": structured_deploys,
         "metrics": [{"label": row["label"], "value": row["value"]} for row in branch_rows],
@@ -1131,32 +1484,41 @@ def compose(database, deploys, metrics, insights, org, branch, query_metrics=Non
 
 
 def collect(token, org, database, branch, period=DEFAULT_PERIOD):
+    try:
+        org = _validate_slug(org, "organization")
+        database = _validate_slug(database, "database")
+        branch = _validate_slug(branch, "branch")
+    except ConfigError as exc:
+        return error_payload(str(exc), _sanitize_text(database, 80) or "PlanetScale")
     period = normalize_period(period)
+    deadline = time.monotonic() + COLLECT_DEADLINE_SEC
     path = (
-        f"/organizations/{urllib.parse.quote(org)}"
-        f"/databases/{urllib.parse.quote(database)}"
+        f"/organizations/{urllib.parse.quote(org, safe='')}"
+        f"/databases/{urllib.parse.quote(database, safe='')}"
     )
     try:
-        payload = request(token, path)
+        payload = request(token, path, deadline=deadline)
     except ApiError as exc:
         return error_payload(
             database_error(exc.status),
             database,
             needs_token=exc.status in (401, 403),
         )
-    branch_path = path + f"/branches/{urllib.parse.quote(branch)}"
-    branches = section(token, path + "/branches", {"per_page": 25})
-    deploys = section(token, path + "/deploy-requests", {"state": "open", "per_page": 25})
-    metrics = fetch_metrics(token, org, database, branch, period)
+    branch_path = path + f"/branches/{urllib.parse.quote(branch, safe='')}"
+    branches = section(token, path + "/branches", {"per_page": 25}, deadline=deadline)
+    deploys = section(token, path + "/deploy-requests", {"state": "open", "per_page": 25}, deadline=deadline)
+    metrics = fetch_metrics(token, org, database, branch, period, deadline=deadline)
     insights = section(
         token,
         branch_path + "/insights",
         {"sort": "errorCount", "dir": "desc", "per_page": 25, "period": period},
+        deadline=deadline,
     )
     query_metrics = section(
         token,
         branch_path + "/metrics",
         {"metrics[]": QUERY_METRIC_NAMES, "period": period},
+        deadline=deadline,
     )
     return compose(payload, deploys, metrics, insights, org, branch, query_metrics, period, branches)
 
@@ -1165,11 +1527,7 @@ def save_token(path, raw):
     line = str(raw or "").strip()
     if not line:
         raise ConfigError("Paste a service token first.")
-    if any(character.isspace() for character in line) or len(line) > TOKEN_LIMIT:
-        raise ConfigError("Paste one line, TOKEN_ID:TOKEN, with no spaces.")
-    token_id, separator, secret = line.partition(":")
-    if not separator or not token_id or not secret:
-        raise ConfigError("Paste one line, TOKEN_ID:TOKEN, with no spaces.")
+    _validate_token_line(line, "Paste one line, TOKEN_ID:TOKEN, with no spaces.")
     dir_fd = _open_token_dir(path, create=True)
     try:
         temp_name = None
@@ -1216,12 +1574,23 @@ def save_token(path, raw):
                     f"Cannot write {path}: {exc.strerror or exc}"
                 ) from None
             raise
+        _cleanup_stale_temps(dir_fd, path)
         return _check_legacy_temp(dir_fd, path, remove=True)
     finally:
         os.close(dir_fd)
 
 
-def main(argv):
+def _read_token_input():
+    if not sys.stdin.isatty():
+        raw = sys.stdin.readline(TOKEN_LIMIT + 65)
+        if len(raw) > TOKEN_LIMIT + 64:
+            raise ConfigError("Paste one line, TOKEN_ID:TOKEN, with no spaces.")
+        if raw:
+            return raw
+    return os.environ.pop("PS_PLUGIN_TOKEN_VALUE", "")
+
+
+def _main(argv):
     saving = len(argv) == 2 and argv[1] == "--save-token"
     try:
         token_path = _resolve_token_path()
@@ -1232,8 +1601,8 @@ def main(argv):
             emit(error_payload(str(exc), "PlanetScale", needs_token=True))
         return 0
     if saving:
-        raw = os.environ.pop("PS_PLUGIN_TOKEN_VALUE", "")
         try:
+            raw = _read_token_input()
             removed_legacy = save_token(token_path, raw)
         except ConfigError as exc:
             emit({"ok": False, "message": str(exc)})
@@ -1250,7 +1619,7 @@ def main(argv):
         return 0
     org, database, branch = argv[1], argv[2], argv[3]
     period = normalize_period(argv[4] if len(argv) == 5 else DEFAULT_PERIOD)
-    label = database or "PlanetScale"
+    label = _sanitize_text(database, 80) or "PlanetScale"
     if not org or not database:
         try:
             harden_token_storage(token_path)
@@ -1263,12 +1632,31 @@ def main(argv):
     if not branch:
         branch = "main"
     try:
+        org = _validate_slug(org, "organization")
+        database = _validate_slug(database, "database")
+        branch = _validate_slug(branch, "branch")
+    except ConfigError as exc:
+        emit(error_payload(str(exc), label))
+        return 0
+    try:
         token = load_token(token_path)
     except ConfigError as exc:
         emit(error_payload(str(exc), label, needs_token=True))
         return 0
     emit(collect(token, org, database, branch, period))
     return 0
+
+
+def main(argv):
+    saving = len(argv) == 2 and argv[1] == "--save-token"
+    try:
+        return _main(argv)
+    except Exception:
+        if saving:
+            emit({"ok": False, "message": "Could not save the service token."})
+        else:
+            emit(error_payload("Unexpected error while checking PlanetScale.", "PlanetScale"))
+        return 0
 
 
 if __name__ == "__main__":

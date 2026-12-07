@@ -558,6 +558,183 @@ class PresenceTests(unittest.TestCase):
             with self.assertRaises(fetch.ConfigError):
                 fetch._resolve_token_path("/")
 
+    def test_redirect_handler_rejects_redirects_without_following(self):
+        handler = fetch._NoRedirectHandler()
+        req = fetch.urllib.request.Request("https://api.planetscale.com/v1/test")
+        from io import BytesIO
+        fp = BytesIO(b"redirect")
+        self.assertIsNone(
+            handler.redirect_request(req, fp, 302, "Found", {"Location": "http://evil.example/"}, "http://evil.example/")
+        )
+        for code in (301, 302, 303, 307, 308):
+            method = getattr(handler, f"http_error_{code}")
+            with self.assertRaises(fetch.urllib.error.HTTPError) as ctx:
+                method(req, fp, code, "Redirect", {"Location": "https://evil.example/steal"})
+            self.assertEqual(ctx.exception.code, code)
+            ctx.exception.close()
+
+    def test_request_rejects_non_finite_json_non_dict_and_oversized_response(self):
+        from io import BytesIO
+
+        class FakeResponse:
+            def __init__(self, payload):
+                self._buf = BytesIO(payload)
+
+            def read(self, size=-1):
+                return self._buf.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        original_open = fetch._OPENER.open
+        try:
+            for bad_body in (b'{"v": NaN}', b'{"v": Infinity}', b'[1, 2, 3]', b'<html>portal</html>', b'\xff\xfe'):
+                fetch._OPENER.open = lambda req, timeout=None, b=bad_body: FakeResponse(b)
+                with self.assertRaises(fetch.ApiError) as ctx:
+                    fetch.request("id:secret", "/organizations/acme/databases/app")
+                self.assertEqual(ctx.exception.status, 0)
+
+            oversized = b"a" * (fetch.MAX_RESPONSE_BYTES + 10)
+            fetch._OPENER.open = lambda req, timeout=None: FakeResponse(oversized)
+            with self.assertRaises(fetch.ApiError) as ctx:
+                fetch.request("id:secret", "/organizations/acme/databases/app")
+            self.assertIn("too large", ctx.exception.body.lower())
+
+            # Expired deadline fails immediately without network I/O
+            with self.assertRaises(fetch.ApiError) as ctx:
+                fetch.request("id:secret", "/organizations/acme/databases/app", deadline=fetch.time.monotonic() - 1)
+            self.assertIn("timed out", ctx.exception.body.lower())
+        finally:
+            fetch._OPENER.open = original_open
+
+    def test_slug_validation_and_path_traversal_rejection(self):
+        for bad in ("..", ".", "../other", "acme/evil", "-flag", "foo bar", "a\nb", "a" * 129):
+            self.assertFalse(fetch._is_valid_slug(bad), bad)
+        for good in ("acme", "my-org_1", "main", "release.v2"):
+            self.assertTrue(fetch._is_valid_slug(good), good)
+
+        res = fetch.collect("id:secret", "acme/../other", "app", "main")
+        self.assertIn("Invalid organization", res["error"])
+        res_branch = fetch.collect("id:secret", "acme", "app", "../../other")
+        self.assertIn("Invalid branch", res_branch["error"])
+
+        branches = fetch.branch_names(
+            {"ok": True, "data": {"data": [{"name": "main"}, {"name": "../evil"}, {"name": "dev/test"}, {"name": "staging"}]}},
+            "main",
+        )
+        self.assertEqual(branches, ["main", "staging"])
+
+    def test_safe_planetscale_url_enforces_host_and_authority(self):
+        valid = "https://app.planetscale.com/acme/app/deploy-requests/12"
+        self.assertEqual(fetch.safe_planetscale_url(valid), valid)
+        self.assertEqual(fetch.safe_planetscale_url("https://app.planetscale.com:443/acme/app"), "https://app.planetscale.com:443/acme/app")
+        for bad in (
+            "http://app.planetscale.com/acme/app",
+            "https://evil.example/acme/app",
+            "https://app.planetscale.com@evil.example/acme/app",
+            "https://user:pass@app.planetscale.com/acme/app",
+            "https://app.planetscale.com:8443/acme/app",
+            "https://app.planetscale.com\\@evil.example/",
+            "https://app.planetscale.com/acme\napp",
+            "https://app.planetscale.com/acme\u202eapp",
+            "https://",
+            "https://app.planetscale.com/" + ("a" * 2100),
+        ):
+            self.assertEqual(fetch.safe_planetscale_url(bad), "", bad)
+
+        payload = fetch.compose(
+            ready_database(html_url="https://evil.example/phish"),
+            deploys([{"number": 1, "branch": "feat", "html_url": "https://app.planetscale.com@evil.example/1"}]),
+            empty_metrics(),
+            empty_insights(),
+            "acme",
+            "app",
+        )
+        self.assertEqual(payload["url"], "https://app.planetscale.com/acme/app")
+        self.assertEqual(payload["deployItems"][0]["url"], "")
+
+    def test_token_validation_rejects_control_and_non_ascii_and_oversized(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bar-token"
+            for bad in ("id:sec\x00ret", "id:sec\x1bret", "id:sec\x7fret", "id:sec\u200bret", "id:sec\nret"):
+                with self.assertRaises(fetch.ConfigError):
+                    fetch.save_token(path, bad)
+            # Oversized token file is rejected cleanly without silent truncation
+            path.write_text((" " * 100) + "id:" + ("a" * 400) + "\n", encoding="utf-8")
+            path.chmod(0o600)
+            with self.assertRaises(fetch.ConfigError):
+                fetch.load_token(path)
+
+    def test_malformed_payloads_and_markup_and_bidi_are_sanitized(self):
+        payload = fetch.compose(
+            {
+                "name": "app\n<img src=\"https://evil.invalid/x\">\u202e",
+                "state": "ready\ninjected line",
+                "ready": True,
+                "open_schema_recommendations_count": "not-a-number",
+            },
+            {"ok": True, "status": 200, "data": {"data": ["not-a-dict", {"number": True, "branch": "feat\x1b[31m", "state": "open\nbad"}]}},
+            {
+                "ok": True,
+                "status": 200,
+                "data": {
+                    "metrics": [
+                        "bad",
+                        {"metric": "primary_cpu_usage", "values": [{"value": float("nan")}, {"value": float("inf")}, {"value": True}, {"value": 12.5}]},
+                    ],
+                    "disk_used_bytes": float("inf"),
+                },
+                "tablets": {"interval": -10, "series": [{"metric": "primary_cpu_usage", "points": [[1000, float("nan")], [1060, 20]]}]},
+            },
+            {"ok": True, "status": 200, "data": {"data": [{"error_count": "bad"}, {"error_count": 3, "normalized_sql": "select 1\x1b[2J\u202e"}]}},
+            "acme",
+            "main",
+            {"ok": True, "status": 200, "data": {"interval": "bad", "series": [{"metric": "latency_p99", "points": [[1000, float("inf")], [1060, 5]]}]}},
+        )
+        encoded = json.dumps(payload, allow_nan=False)
+        self.assertNotIn("\x1b", encoded)
+        self.assertNotIn("\u202e", encoded)
+        self.assertNotIn("\n", payload["state"])
+        self.assertEqual(payload["queryErrorCount"], 3)
+
+    def test_stale_temp_files_cleaned_up_safely(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            token_path = root / "bar-token"
+            token_path.write_text("id:secret\n", encoding="utf-8")
+            token_path.chmod(0o600)
+            stale = root / ".bar-token.0123456789abcdef"
+            stale.write_text("id:old\n", encoding="utf-8")
+            stale.chmod(0o600)
+            old_time = fetch.time.time() - 120
+            os.utime(stale, (old_time, old_time))
+            fresh = root / ".bar-token.fedcba9876543210"
+            fresh.write_text("id:in-flight\n", encoding="utf-8")
+            fresh.chmod(0o600)
+
+            self.assertEqual(fetch.load_token(token_path), "id:secret")
+            self.assertFalse(stale.exists())
+            self.assertTrue(fresh.exists())
+
+    def test_save_token_reads_from_stdin(self):
+        from io import StringIO
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bar-token"
+            os.environ["PS_PLUGIN_TOKEN_FILE"] = str(path)
+            original_stdin = sys.stdin
+            sys.stdin = StringIO("stdin-id:stdin-secret\n")
+            try:
+                raw = self._capture_main(["fetch.py", "--save-token"])
+            finally:
+                sys.stdin = original_stdin
+                os.environ.pop("PS_PLUGIN_TOKEN_FILE", None)
+            self.assertTrue(json.loads(raw)["ok"])
+            self.assertNotIn("stdin-secret", raw)
+            self.assertEqual(fetch.load_token(path), "stdin-id:stdin-secret")
+
     def test_missing_token_asks_for_one(self):
         with tempfile.TemporaryDirectory() as directory:
             missing = Path(directory) / "missing-token"
