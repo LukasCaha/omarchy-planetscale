@@ -764,6 +764,38 @@ class PresenceTests(unittest.TestCase):
     def test_unauthorized(self):
         self.assertIn("Unauthorized", fetch.database_error(401))
 
+    def test_error_kinds_distinguish_network_and_token_failures(self):
+        original_request = fetch.request
+        try:
+            def fail_network(*args, **kwargs):
+                raise fetch.ApiError(0, "network down", "/organizations/acme/databases/app")
+
+            fetch.request = fail_network
+            offline = fetch.collect("id:secret", "acme", "app", "main")
+            self.assertEqual(offline["tone"], "offline")
+            self.assertEqual(offline["errorKind"], "network")
+            self.assertFalse(offline["needsToken"])
+
+            def fail_auth(*args, **kwargs):
+                raise fetch.ApiError(401, "unauthorized", "/organizations/acme/databases/app")
+
+            fetch.request = fail_auth
+            auth = fetch.collect("id:secret", "acme", "app", "main")
+            self.assertEqual(auth["tone"], "token")
+            self.assertEqual(auth["errorKind"], "token")
+            self.assertTrue(auth["needsToken"])
+
+            def fail_server(*args, **kwargs):
+                raise fetch.ApiError(500, "boom", "/organizations/acme/databases/app")
+
+            fetch.request = fail_server
+            server = fetch.collect("id:secret", "acme", "app", "main")
+            self.assertEqual(server["tone"], "bad")
+            self.assertEqual(server["errorKind"], "error")
+            self.assertFalse(server["needsToken"])
+        finally:
+            fetch.request = original_request
+
     def test_token_file_must_be_private(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "bar-token"

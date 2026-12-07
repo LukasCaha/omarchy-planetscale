@@ -192,10 +192,13 @@ def _validate_token_line(line, error_message):
     return line
 
 
-def error_payload(message, name, needs_token=False):
+def error_payload(message, name, needs_token=False, error_kind="error"):
+    kind = "token" if needs_token else error_kind
+    tone = "token" if kind == "token" else ("offline" if kind == "network" else "bad")
     return {
         "name": name or "PlanetScale",
-        "tone": "bad",
+        "tone": tone,
+        "errorKind": kind,
         "tooltip": message,
         "url": "",
         "error": message,
@@ -1499,10 +1502,13 @@ def collect(token, org, database, branch, period=DEFAULT_PERIOD):
     try:
         payload = request(token, path, deadline=deadline)
     except ApiError as exc:
+        is_token = exc.status in (401, 403)
+        kind = "token" if is_token else ("network" if exc.status == 0 else "error")
         return error_payload(
             database_error(exc.status),
             database,
-            needs_token=exc.status in (401, 403),
+            needs_token=is_token,
+            error_kind=kind,
         )
     branch_path = path + f"/branches/{urllib.parse.quote(branch, safe='')}"
     branches = section(token, path + "/branches", {"per_page": 25}, deadline=deadline)

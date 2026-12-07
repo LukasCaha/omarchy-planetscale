@@ -33,6 +33,12 @@ Panel {
   property bool copiedFlash: false
   readonly property var periodOptions: ["15m", "1h", "6h", "1d", "7d"]
   readonly property color warnColor: Commons.Color.warning
+  readonly property color mutedColor: Commons.Color.muted
+  readonly property string barStatusText: {
+    if (root.tone === "offline") return strings.t("bar.offline")
+    if (root.tone === "token") return strings.t("bar.token")
+    return ""
+  }
 
   readonly property var chartList: {
     var charts = root.status ? root.status.charts : []
@@ -89,6 +95,7 @@ Panel {
   }
 
   readonly property string barPinText: {
+    if (root.barStatusText !== "") return root.barStatusText
     var rows = root.numberRows
     var parts = []
     for (var p = 0; p < root.pinIds.length; p++) {
@@ -427,11 +434,15 @@ Panel {
       }
     }
     if (data.error) {
-      if (root.lastGoodTooltip !== "" && data.needsToken !== true) {
-        root.staleNote = strings.t("error.stale").arg(root.lastSuccessText)
+      var isToken = data.needsToken === true || data.errorKind === "token"
+      var isNetwork = !isToken && (data.errorKind === "network" || data.tone === "offline")
+      if (root.lastGoodTooltip !== "" && !isToken) {
+        root.tone = isNetwork ? "offline" : "bad"
+        root.staleNote = (isNetwork ? strings.t("error.offlineStale") : strings.t("error.stale")).arg(root.lastSuccessText)
+        if (isNetwork) root.tooltipText = root.neutralizeMarkup(data.tooltip || data.error, 300)
         return
       }
-      root.tone = "bad"
+      root.tone = isToken ? "token" : (isNetwork ? "offline" : "bad")
       root.tooltipText = root.neutralizeMarkup(data.tooltip || data.error, 300)
       root.openUrl = ""
       root.status = data
@@ -578,7 +589,17 @@ Panel {
     onTriggered: {
       if (fetchProc.running) {
         fetchProc.running = false
-        root.applyRaw("", fetchProc.generation)
+        root.applyPayload({
+          name: root.sanitizeText(root.setting("database", "PlanetScale"), 80),
+          tone: "offline",
+          errorKind: "network",
+          tooltip: "PlanetScale API is unreachable.",
+          url: "",
+          error: "timeout",
+          deployLines: [],
+          deployItems: [],
+          metrics: []
+        })
       }
     }
   }
@@ -746,7 +767,9 @@ Panel {
             iconComponent: Component {
               PlanetScaleLogo {
                 iconSize: Style.font.display
-                color: root.tone === "bad" ? root.urgent : (root.tone === "warn" ? root.warnColor : root.foreground)
+                color: (root.tone === "bad" || root.tone === "token")
+                  ? root.urgent
+                  : (root.tone === "warn" ? root.warnColor : (root.tone === "offline" ? root.mutedColor : root.foreground))
               }
             }
 
@@ -890,7 +913,7 @@ Panel {
             text: root.tooltipText
             textFormat: Text.PlainText
             wrapMode: Text.WordWrap
-            color: root.urgent
+            color: root.tone === "offline" ? root.mutedColor : root.urgent
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall
           }

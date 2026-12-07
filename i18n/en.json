@@ -16,7 +16,10 @@
   "token.saving": "Saving…",
   "token.saved": "Saved the service token.",
   "token.saveError": "Could not save the service token.",
+  "bar.offline": "offline",
+  "bar.token": "token",
   "error.stale": "Update failed · last ok %1",
+  "error.offlineStale": "Offline · last ok %1",
   "error.badJson": "Could not read PlanetScale status.",
   "error.missingSettings": "Set organization and database on the plugin entry in ~/.config/omarchy/shell.json.",
   "query.errors": {
