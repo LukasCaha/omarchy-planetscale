@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Shapes
 import qs.Commons
+import qs.Commons as Commons
 
 // PlanetScale mark from Simple Icons (CC0), painted in the bar foreground.
 Item {
@@ -8,7 +9,7 @@ Item {
 
   property real iconSize: Style.bar.iconCanvas
   property real opticalScale: 1
-  property color color: Color.foreground
+  property color color: Commons.Color.foreground
 
   implicitWidth: iconSize
   implicitHeight: iconSize

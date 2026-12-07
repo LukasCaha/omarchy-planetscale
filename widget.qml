@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 BarWidget {
@@ -11,13 +12,13 @@ BarWidget {
   readonly property var panelItem: panelLoader.item
   readonly property bool opened: panelItem ? panelItem.opened === true : false
   readonly property bool popoutSwitchClosing: panelItem ? panelItem.popoutSwitchClosing === true : false
-  readonly property color warnColor: Color.warning
+  readonly property color warnColor: Commons.Color.warning
   readonly property string tone: panelItem ? panelItem.tone : "ok"
   readonly property color logoColor: tone === "bad"
-    ? (bar ? bar.urgent : Color.bar.active)
+    ? (bar ? bar.urgent : Commons.Color.bar.active)
     : tone === "warn"
       ? warnColor
-      : (bar ? bar.barForeground : Color.bar.text)
+      : (bar ? bar.barForeground : Commons.Color.bar.text)
 
   readonly property string pinText: panelItem ? panelItem.barPinText : ""
   readonly property real iconSlot: Style.bar.iconSlot

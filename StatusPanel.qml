@@ -32,7 +32,7 @@ Panel {
   property string activeBranch: "main"
   property bool copiedFlash: false
   readonly property var periodOptions: ["15m", "1h", "6h", "1d", "7d"]
-  readonly property color warnColor: Color.warning
+  readonly property color warnColor: Commons.Color.warning
 
   readonly property var chartList: {
     var charts = root.status ? root.status.charts : []
@@ -48,8 +48,8 @@ Panel {
   readonly property string activeChartId: activeChart && activeChart.id ? activeChart.id : ""
   readonly property var activeSeries: activeChart && activeChart.series ? activeChart.series : []
 
-  readonly property color foreground: Color.popups.text
-  readonly property color urgent: Color.urgent
+  readonly property color foreground: Commons.Color.popups.text
+  readonly property color urgent: Commons.Color.urgent
   readonly property color dim: Util.alpha(foreground, 0.62)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property string fetchScript: scriptPath(Qt.resolvedUrl("fetch.py"))
@@ -167,7 +167,7 @@ Panel {
   }
 
   function chartColor(seriesId) {
-    if (seriesId === "p99" || seriesId === "qps" || seriesId === "cpu") return Color.accent
+    if (seriesId === "p99" || seriesId === "qps" || seriesId === "cpu") return Commons.Color.accent
     if (seriesId === "p95" || seriesId === "memory") return root.warnColor
     return root.dim
   }
@@ -582,10 +582,10 @@ Panel {
                 implicitHeight: branchRow.implicitHeight + Style.space(4)
                 radius: Style.cornerRadius
                 color: selected
-                  ? Style.selectedFillFor(root.foreground, Color.accent)
-                  : (branchMouse.containsMouse && interactive ? Style.hoverFillFor(root.foreground, Color.accent) : "transparent")
+                  ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
+                  : (branchMouse.containsMouse && interactive ? Style.hoverFillFor(root.foreground, Commons.Color.accent) : "transparent")
                 borderSpec: selected
-                  ? Border.flat(Util.alpha(Color.accent, 0.45), 1)
+                  ? Border.flat(Util.alpha(Commons.Color.accent, 0.45), 1)
                   : Border.flat(Util.alpha(root.foreground, 0.16), 1)
                 Behavior on color { ColorAnimation { duration: Style.duration(80) } }
 
@@ -597,7 +597,7 @@ Panel {
                   Text {
                     text: "󰘬"
                     textFormat: Text.PlainText
-                    color: branchPill.selected ? Color.accent : root.dim
+                    color: branchPill.selected ? Commons.Color.accent : root.dim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                     anchors.verticalCenter: parent.verticalCenter
@@ -635,8 +635,8 @@ Panel {
                 implicitHeight: stateLabel.implicitHeight + Style.space(4)
                 radius: Style.cornerRadius
                 color: pinned
-                  ? Style.selectedFillFor(root.foreground, Color.accent)
-                  : (stateMouse.containsMouse ? Style.hoverFillFor(root.foreground, Color.accent) : "transparent")
+                  ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
+                  : (stateMouse.containsMouse ? Style.hoverFillFor(root.foreground, Commons.Color.accent) : "transparent")
                 borderSpec: Border.flat(Util.alpha(root.foreground, 0.16), 1)
 
                 Text {
@@ -644,7 +644,7 @@ Panel {
                   anchors.centerIn: parent
                   text: (statePill.pinned ? "● " : "") + (statePill.modelData.label || "") + " " + (statePill.modelData.value || "")
                   textFormat: Text.PlainText
-                  color: statePill.pinned ? Color.accent : root.dim
+                  color: statePill.pinned ? Commons.Color.accent : root.dim
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
                 }
@@ -761,8 +761,8 @@ Panel {
                     radius: Style.cornerRadius
                     borderSpec: Border.none()
                     color: active
-                      ? Style.selectedFillFor(root.foreground, Color.accent)
-                      : (tabMouse.containsMouse ? Style.hoverFillFor(root.foreground, Color.accent) : "transparent")
+                      ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
+                      : (tabMouse.containsMouse ? Style.hoverFillFor(root.foreground, Commons.Color.accent) : "transparent")
                     Behavior on color { ColorAnimation { duration: Style.duration(80) } }
 
                     Text {
@@ -770,7 +770,7 @@ Panel {
                       anchors.centerIn: parent
                       text: tabBtn.modelData.label || ""
                       textFormat: Text.PlainText
-                      color: tabBtn.active ? Style.selectedStateColor(root.foreground, Color.accent) : root.dim
+                      color: tabBtn.active ? Style.selectedStateColor(root.foreground, Commons.Color.accent) : root.dim
                       font.bold: tabBtn.active
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
@@ -804,8 +804,8 @@ Panel {
                     radius: Style.cornerRadius
                     borderSpec: Border.none()
                     color: active
-                      ? Style.selectedFillFor(root.foreground, Color.accent)
-                      : (periodMouse.containsMouse ? Style.hoverFillFor(root.foreground, Color.accent) : "transparent")
+                      ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
+                      : (periodMouse.containsMouse ? Style.hoverFillFor(root.foreground, Commons.Color.accent) : "transparent")
                     Behavior on color { ColorAnimation { duration: Style.duration(80) } }
 
                     Text {
@@ -813,7 +813,7 @@ Panel {
                       anchors.centerIn: parent
                       text: periodBtn.modelData
                       textFormat: Text.PlainText
-                      color: periodBtn.active ? Style.selectedStateColor(root.foreground, Color.accent) : root.dim
+                      color: periodBtn.active ? Style.selectedStateColor(root.foreground, Commons.Color.accent) : root.dim
                       font.bold: periodBtn.active
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
@@ -837,7 +837,7 @@ Panel {
               height: Style.space(86)
               chart: root.activeChart
               foreground: root.foreground
-              accentColor: Color.accent
+              accentColor: Commons.Color.accent
               warningColor: root.warnColor
             }
 
@@ -888,7 +888,7 @@ Panel {
                 anchors.verticalCenter: parent.verticalCenter
                 text: plot.hoverIndex >= 0 ? root.chartHoverTime(root.activeChart, plot.hoverIndex) : plot.peakLabel
                 textFormat: Text.PlainText
-                color: plot.hoverIndex >= 0 ? Color.accent : root.dim
+                color: plot.hoverIndex >= 0 ? Commons.Color.accent : root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
               }
@@ -943,8 +943,8 @@ Panel {
                 radius: Style.cornerRadius
                 borderSpec: Border.none()
                 color: deployMouse.containsMouse && hasUrl
-                  ? Style.hoverFillFor(root.foreground, Color.accent)
-                  : Style.normalFillFor(root.foreground, Color.accent)
+                  ? Style.hoverFillFor(root.foreground, Commons.Color.accent)
+                  : Style.normalFillFor(root.foreground, Commons.Color.accent)
                 Behavior on color { ColorAnimation { duration: Style.duration(80) } }
 
                 Item {
@@ -968,7 +968,7 @@ Panel {
                       anchors.verticalCenter: parent.verticalCenter
                       color: deployRow.modelData.tone === "bad"
                         ? root.urgent
-                        : (deployRow.modelData.tone === "warn" ? root.warnColor : Color.accent)
+                        : (deployRow.modelData.tone === "warn" ? root.warnColor : Commons.Color.accent)
                     }
 
                     Text {
@@ -1040,7 +1040,7 @@ Panel {
                   ? strings.t("hint.copied")
                   : strings.tn("query.errors", root.queryErrorCount).arg(Commons.I18n.formatNumber(root.queryErrorCount))
                 textFormat: Text.PlainText
-                color: root.copiedFlash ? Color.accent : root.urgent
+                color: root.copiedFlash ? Commons.Color.accent : root.urgent
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 font.bold: true
@@ -1054,9 +1054,9 @@ Panel {
               implicitHeight: sqlText.implicitHeight + Style.space(10)
               radius: Style.cornerRadius
               color: sqlMouse.pressed
-                ? Style.pressedFillFor(root.foreground, Color.accent)
-                : (sqlMouse.containsMouse ? Style.hoverFillFor(root.foreground, Color.accent) : Style.normalFillFor(root.foreground, Color.accent))
-              borderSpec: Border.flat(Util.alpha(root.copiedFlash ? Color.accent : root.foreground, root.copiedFlash ? 0.55 : 0.14), 1)
+                ? Style.pressedFillFor(root.foreground, Commons.Color.accent)
+                : (sqlMouse.containsMouse ? Style.hoverFillFor(root.foreground, Commons.Color.accent) : Style.normalFillFor(root.foreground, Commons.Color.accent))
+              borderSpec: Border.flat(Util.alpha(root.copiedFlash ? Commons.Color.accent : root.foreground, root.copiedFlash ? 0.55 : 0.14), 1)
               Behavior on color { ColorAnimation { duration: Style.duration(80) } }
 
               Text {
@@ -1106,14 +1106,14 @@ Panel {
     implicitHeight: cardCol.implicitHeight + Style.space(10)
     radius: Style.cornerRadius
     color: cardMouse.pressed && pinnable
-      ? Style.pressedFillFor(root.foreground, Color.accent)
+      ? Style.pressedFillFor(root.foreground, Commons.Color.accent)
       : (pinned
-        ? Style.selectedFillFor(root.foreground, Color.accent)
+        ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
         : (cardMouse.containsMouse && pinnable
-          ? Style.hoverFillFor(root.foreground, Color.accent)
-          : Style.normalFillFor(root.foreground, Color.accent)))
+          ? Style.hoverFillFor(root.foreground, Commons.Color.accent)
+          : Style.normalFillFor(root.foreground, Commons.Color.accent)))
     borderSpec: pinned
-      ? Border.flat(Util.alpha(Color.accent, 0.5), 1)
+      ? Border.flat(Util.alpha(Commons.Color.accent, 0.5), 1)
       : Border.flat(Util.alpha(root.foreground, cardMouse.containsMouse && pinnable ? 0.25 : 0.1), 1)
     Behavior on color { ColorAnimation { duration: Style.duration(80) } }
 
@@ -1122,7 +1122,7 @@ Panel {
       width: Style.space(5)
       height: Style.space(5)
       radius: width / 2
-      color: Color.accent
+      color: Commons.Color.accent
       anchors.top: parent.top
       anchors.right: parent.right
       anchors.topMargin: Style.space(6)
@@ -1208,8 +1208,8 @@ Panel {
 
     readonly property bool _hot: mouse.containsMouse && !btn.busy
     color: mouse.pressed && !btn.busy
-      ? Style.pressedFillFor(btn.foreground, Color.accent)
-      : (_hot ? Style.hoverFillFor(btn.foreground, Color.accent) : "transparent")
+      ? Style.pressedFillFor(btn.foreground, Commons.Color.accent)
+      : (_hot ? Style.hoverFillFor(btn.foreground, Commons.Color.accent) : "transparent")
     Behavior on color { ColorAnimation { duration: Style.duration(80) } }
 
     scale: mouse.pressed && !btn.busy ? 0.92 : 1.0
@@ -1221,7 +1221,7 @@ Panel {
       y: Math.round((btn.height - height) / 2)
       textFormat: Text.PlainText
       text: "󰑐"
-      color: btn.justFinished ? Color.accent : btn.foreground
+      color: btn.justFinished ? Commons.Color.accent : btn.foreground
       font.family: btn.fontFamily
       font.pixelSize: btn.fontSize
       opacity: btn.busy ? 0 : 1
@@ -1249,7 +1249,7 @@ Panel {
           width: dotSize
           height: dotSize
           radius: dotSize / 2
-          color: Color.accent
+          color: Commons.Color.accent
           opacity: 0.35
 
           SequentialAnimation {
@@ -1294,9 +1294,9 @@ Panel {
   component ChartPlot: Canvas {
     id: plot
     property var chart: null
-    property color foreground: Color.popups.text
-    property color accentColor: Color.accent
-    property color warningColor: Color.warning
+    property color foreground: Commons.Color.popups.text
+    property color accentColor: Commons.Color.accent
+    property color warningColor: Commons.Color.warning
     property int hoverIndex: -1
 
     readonly property int pointCount: {
