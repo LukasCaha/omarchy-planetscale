@@ -46,7 +46,7 @@ Set your database on that entry in `~/.config/omarchy/shell.json`:
 
 Create a PlanetScale service token with `read_database`, `read_branch`, and `read_deploy_request`.
 
-Save it as one line, `TOKEN_ID:TOKEN`, in `~/.config/planetscale/bar-token` with mode `0600`. If the file is missing or rejected by PlanetScale, the panel prompts you to paste the token and writes it atomically with mode `0600` (and mode `0700` on `~/.config/planetscale`). The token is never stored in this repository. `PS_PLUGIN_TOKEN_FILE` overrides the path.
+Save it as one line, `TOKEN_ID:TOKEN`, in `~/.config/planetscale/bar-token` with mode `0600`. If the file is missing or rejected by PlanetScale, the panel prompts you to paste the token and writes it atomically with mode `0600` (and mode `0700` on `~/.config/planetscale`). On startup, the plugin also restricts `~/.config/planetscale` to `0700` (without following symlinks) and checks for any leftover `~/.config/planetscale/bar-token.tmp` from an interrupted save in an older version—restricting it to `0600` and prompting you to rotate any token that may have been exposed. The token is never stored in this repository. `PS_PLUGIN_TOKEN_FILE` overrides the path.
 
 ## Dependencies
 

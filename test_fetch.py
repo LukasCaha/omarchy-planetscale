@@ -426,6 +426,138 @@ class PresenceTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE((parent / "bar-token").stat().st_mode), 0o600)
 
+    def test_startup_restricts_default_dir_and_legacy_temp_file_and_warns_to_rotate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory) / "planetscale"
+            parent.mkdir(mode=0o755)
+            parent.chmod(0o755)
+            token_path = parent / "bar-token"
+            token_path.write_text("id:secret\n", encoding="utf-8")
+            token_path.chmod(0o600)
+            legacy = parent / "bar-token.tmp"
+            legacy.write_text("id:old-secret\n", encoding="utf-8")
+            legacy.chmod(0o644)
+            original = fetch.TOKEN_PATH
+            fetch.TOKEN_PATH = token_path
+            os.environ["PS_PLUGIN_TOKEN_FILE"] = str(token_path)
+            try:
+                first = json.loads(self._capture_main(["fetch.py", "acme", "app", "main"]))
+                self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(legacy.stat().st_mode), 0o600)
+                self.assertTrue(first["needsToken"])
+                self.assertIn("rotate", first["error"].lower())
+                self.assertIn("0600", first["error"])
+                # Subsequent polls continue warning until the user rotates/saves or deletes it.
+                second = json.loads(self._capture_main(["fetch.py", "acme", "app", "main"]))
+                self.assertTrue(second["needsToken"])
+                self.assertIn("rotate", second["error"].lower())
+                # Saving a rotated token removes the legacy temp file and restores access.
+                os.environ["PS_PLUGIN_TOKEN_VALUE"] = "id2:rotated-secret"
+                saved = json.loads(self._capture_main(["fetch.py", "--save-token"]))
+                self.assertTrue(saved["ok"])
+                self.assertFalse(legacy.exists())
+                self.assertEqual(fetch.load_token(token_path), "id2:rotated-secret")
+            finally:
+                fetch.TOKEN_PATH = original
+                os.environ.pop("PS_PLUGIN_TOKEN_FILE", None)
+                os.environ.pop("PS_PLUGIN_TOKEN_VALUE", None)
+
+    def test_startup_restricts_default_dir_even_without_legacy_temp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory) / "planetscale"
+            parent.mkdir(mode=0o755)
+            parent.chmod(0o755)
+            token_path = parent / "bar-token"
+            token_path.write_text("id:secret\n", encoding="utf-8")
+            token_path.chmod(0o600)
+            original = fetch.TOKEN_PATH
+            fetch.TOKEN_PATH = token_path
+            try:
+                self.assertEqual(fetch.load_token(token_path), "id:secret")
+            finally:
+                fetch.TOKEN_PATH = original
+            self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o700)
+
+    def test_legacy_temp_and_token_dir_checks_never_follow_symlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            outside_file = root / "outside-file"
+            outside_file.write_text("untouched\n", encoding="utf-8")
+            outside_file.chmod(0o644)
+
+            parent = root / "planetscale"
+            parent.mkdir(mode=0o755)
+            parent.chmod(0o755)
+            token_path = parent / "bar-token"
+            token_path.write_text("id:secret\n", encoding="utf-8")
+            token_path.chmod(0o600)
+            legacy_link = parent / "bar-token.tmp"
+            legacy_link.symlink_to(outside_file)
+
+            with self.assertRaises(fetch.ConfigError):
+                fetch.load_token(token_path)
+            self.assertEqual(stat.S_IMODE(outside_file.stat().st_mode), 0o644)
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "untouched\n")
+            self.assertTrue(legacy_link.is_symlink())
+
+            # Saving also refuses to modify or follow the legacy symlink target.
+            fetch.save_token(token_path, "id2:new-secret")
+            self.assertEqual(stat.S_IMODE(outside_file.stat().st_mode), 0o644)
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "untouched\n")
+            self.assertTrue(legacy_link.is_symlink())
+
+            # Default token directory as a symlink must never be followed or chmodded.
+            outside_dir = root / "outside-dir"
+            outside_dir.mkdir(mode=0o755)
+            outside_dir.chmod(0o755)
+            dir_link = root / "planetscale-link"
+            dir_link.symlink_to(outside_dir)
+            original = fetch.TOKEN_PATH
+            fetch.TOKEN_PATH = dir_link / "bar-token"
+            try:
+                with self.assertRaises(fetch.ConfigError):
+                    fetch.load_token(fetch.TOKEN_PATH)
+                with self.assertRaises(fetch.ConfigError):
+                    fetch.save_token(fetch.TOKEN_PATH, "id3:secret")
+            finally:
+                fetch.TOKEN_PATH = original
+            self.assertEqual(stat.S_IMODE(outside_dir.stat().st_mode), 0o755)
+            self.assertFalse((outside_dir / "bar-token").exists())
+
+    def test_load_token_refuses_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "real-token"
+            target.write_text("id:secret\n", encoding="utf-8")
+            target.chmod(0o600)
+            link = root / "bar-token"
+            link.symlink_to(target)
+            with self.assertRaises(fetch.ConfigError):
+                fetch.load_token(link)
+
+    def test_hardlink_and_empty_token_file_env_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            token_path = root / "bar-token"
+            token_path.write_text("id:secret\n", encoding="utf-8")
+            token_path.chmod(0o600)
+            legacy = root / "bar-token.tmp"
+            legacy.write_text("id:old\n", encoding="utf-8")
+            legacy.chmod(0o644)
+            other_link = root / "extra-link"
+            os.link(legacy, other_link)
+            with self.assertRaises(fetch.ConfigError) as ctx:
+                fetch.load_token(token_path)
+            self.assertIn("hard link", str(ctx.exception).lower())
+            # save_token must not report removal if the legacy file is a hardlink
+            self.assertFalse(fetch.save_token(token_path, "id2:new"))
+            self.assertTrue(legacy.exists())
+
+            # Empty PS_PLUGIN_TOKEN_FILE falls back to TOKEN_PATH rather than CWD
+            self.assertEqual(fetch._resolve_token_path(""), fetch.TOKEN_PATH)
+            with self.assertRaises(fetch.ConfigError):
+                fetch._resolve_token_path("/")
+
     def test_missing_token_asks_for_one(self):
         with tempfile.TemporaryDirectory() as directory:
             missing = Path(directory) / "missing-token"

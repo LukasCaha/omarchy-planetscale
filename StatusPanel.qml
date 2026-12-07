@@ -333,7 +333,7 @@ Panel {
 
   function applyPayload(data) {
     if (data.error) {
-      if (root.lastGoodTooltip !== "") {
+      if (root.lastGoodTooltip !== "" && data.needsToken !== true) {
         root.staleNote = strings.t("error.stale").arg(root.lastSuccessText)
         return
       }

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Print one JSON line describing a PlanetScale database for the bar plugin."""
 
+import errno
 import json
 import os
+import secrets
+import stat
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -105,15 +107,239 @@ def error_payload(message, name, needs_token=False):
     }
 
 
-def load_token(path):
-    if not path.is_file():
-        raise ConfigError("No service token yet.")
-    mode = path.stat().st_mode
-    if mode & 0o077:
+def _legacy_temp_name(path):
+    return path.name + ".tmp"
+
+
+def _resolve_token_path(raw=None):
+    if raw is None:
+        raw = os.environ.get("PS_PLUGIN_TOKEN_FILE", "")
+    text = str(raw or "").strip()
+    if not text:
+        return TOKEN_PATH
+    expanded = os.path.expanduser(text)
+    normalized = os.path.abspath(expanded)
+    base = os.path.basename(normalized)
+    if not base or base in (".", ".."):
+        raise ConfigError(f"Invalid token file path: {text}")
+    return Path(normalized)
+
+
+def _open_token_dir(path, create=False):
+    raw_name = path.name
+    if not raw_name or raw_name in (".", ".."):
+        raise ConfigError(f"Invalid token file path: {path}")
+    parent = Path(os.path.abspath(os.path.expanduser(str(path.parent))))
+    default_parent = Path(os.path.abspath(os.path.expanduser(str(TOKEN_PATH.parent))))
+    is_default = parent == default_parent
+    if create:
+        try:
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ConfigError(f"Cannot create {parent}: {exc.strerror or exc}") from None
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    try:
+        dir_fd = os.open(parent, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ConfigError(f"{parent} must not be a symlink.") from None
+        raise ConfigError(f"Cannot access {parent}: {exc.strerror or exc}") from None
+    try:
+        if is_default:
+            dir_stat = os.fstat(dir_fd)
+            if dir_stat.st_uid != os.getuid():
+                raise ConfigError(f"{parent} is not owned by the current user.")
+            if stat.S_IMODE(dir_stat.st_mode) & 0o077:
+                os.fchmod(dir_fd, 0o700)
+    except ConfigError:
+        os.close(dir_fd)
+        raise
+    except OSError as exc:
+        os.close(dir_fd)
         raise ConfigError(
-            f"{path} is readable by other users. Run: chmod 600 {path}"
+            f"Cannot restrict permissions on {parent}: {exc.strerror or exc}"
+        ) from None
+    return dir_fd
+
+
+def _check_legacy_temp(dir_fd, path, remove=False):
+    legacy_name = _legacy_temp_name(path)
+    legacy_path = path.with_name(legacy_name)
+    try:
+        legacy_stat = os.lstat(legacy_name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if remove:
+            return False
+        raise ConfigError(f"Cannot inspect {legacy_path}: {exc.strerror or exc}") from None
+
+    if stat.S_ISLNK(legacy_stat.st_mode):
+        if remove:
+            return False
+        raise ConfigError(
+            f"Refusing to follow symlink at {legacy_path}. Remove it and verify your token permissions."
         )
-    line = path.read_text(encoding="utf-8").strip()
+
+    if not stat.S_ISREG(legacy_stat.st_mode):
+        if remove:
+            return False
+        raise ConfigError(
+            f"Unexpected non-regular file at {legacy_path}. Remove it and check your token directory."
+        )
+
+    restricted = False
+    open_flags = (
+        os.O_RDONLY
+        | os.O_NOFOLLOW
+        | os.O_NONBLOCK
+        | os.O_CLOEXEC
+        | getattr(os, "O_NOCTTY", 0)
+    )
+    try:
+        fd = os.open(legacy_name, open_flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            if remove:
+                return False
+            raise ConfigError(
+                f"Refusing to follow symlink at {legacy_path}. Remove it and verify your token permissions."
+            ) from None
+        if not remove:
+            raise ConfigError(
+                f"Found legacy temporary token file {legacy_path} and could not restrict it ({exc.strerror or exc}). "
+                f"Remove {legacy_path} and rotate any PlanetScale service token that may have been exposed."
+            ) from None
+        return False
+
+    try:
+        fd_stat = os.fstat(fd)
+        if not stat.S_ISREG(fd_stat.st_mode):
+            if remove:
+                return False
+            raise ConfigError(
+                f"Unexpected non-regular file at {legacy_path}. Remove it and check your token directory."
+            )
+        if fd_stat.st_uid != os.getuid():
+            if remove:
+                return False
+            raise ConfigError(
+                f"Legacy temporary token file {legacy_path} is not owned by the current user. "
+                f"Remove it and rotate any PlanetScale service token that may have been exposed."
+            )
+        if fd_stat.st_nlink > 1:
+            if remove:
+                return False
+            raise ConfigError(
+                f"Legacy temporary token file {legacy_path} has multiple hard links. "
+                f"Remove all copies and rotate any PlanetScale service token that may have been exposed."
+            )
+        if stat.S_IMODE(fd_stat.st_mode) & 0o077:
+            os.fchmod(fd, 0o600)
+            restricted = True
+        if remove:
+            target_id = (fd_stat.st_dev, fd_stat.st_ino)
+            try:
+                current_stat = os.lstat(legacy_name, dir_fd=dir_fd)
+                if (
+                    stat.S_ISREG(current_stat.st_mode)
+                    and (current_stat.st_dev, current_stat.st_ino) == target_id
+                ):
+                    os.unlink(legacy_name, dir_fd=dir_fd)
+                    return True
+            except OSError:
+                return False
+            return False
+    except OSError as exc:
+        if not remove:
+            raise ConfigError(
+                f"Found legacy temporary token file {legacy_path} and could not restrict it ({exc.strerror or exc}). "
+                f"Remove {legacy_path} and rotate any PlanetScale service token that may have been exposed."
+            ) from None
+        return False
+    finally:
+        os.close(fd)
+
+    if restricted:
+        action = (
+            f"Found legacy temporary token file {legacy_path} with broad permissions "
+            "and restricted it to 0600."
+        )
+    else:
+        action = f"Found legacy temporary token file {legacy_path} from an older version."
+    raise ConfigError(
+        f"{action} Rotate any PlanetScale service token that may have been exposed, "
+        f"then paste the new token below or remove {legacy_path}."
+    )
+
+
+def harden_token_storage(path):
+    dir_fd = _open_token_dir(path, create=False)
+    if dir_fd is None:
+        return
+    try:
+        _check_legacy_temp(dir_fd, path, remove=False)
+    finally:
+        os.close(dir_fd)
+
+
+def load_token(path):
+    dir_fd = _open_token_dir(path, create=False)
+    if dir_fd is None:
+        raise ConfigError("No service token yet.")
+    try:
+        _check_legacy_temp(dir_fd, path, remove=False)
+        try:
+            fd = os.open(
+                path.name,
+                os.O_RDONLY
+                | os.O_NOFOLLOW
+                | os.O_NONBLOCK
+                | os.O_CLOEXEC
+                | getattr(os, "O_NOCTTY", 0),
+                dir_fd=dir_fd,
+            )
+        except FileNotFoundError:
+            raise ConfigError("No service token yet.") from None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ConfigError(f"{path} must not be a symlink.") from None
+            raise ConfigError(f"Cannot read {path}: {exc.strerror or exc}") from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ConfigError("No service token yet.")
+            if st.st_uid != os.getuid():
+                raise ConfigError(f"{path} is not owned by the current user.")
+            if st.st_nlink > 1:
+                raise ConfigError(
+                    f"{path} has multiple hard links. Remove extra links and rotate the token."
+                )
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                raise ConfigError(
+                    f"{path} is readable by other users. Run: chmod 600 {path} and rotate the token."
+                )
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                raw = handle.read(TOKEN_LIMIT + 65)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    finally:
+        os.close(dir_fd)
+    if len(raw) > TOKEN_LIMIT + 64:
+        raise ConfigError(f"{path} must be one line: TOKEN_ID:TOKEN")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConfigError(f"{path} must be one line: TOKEN_ID:TOKEN") from None
+    line = text.strip()
+    if len(line) > TOKEN_LIMIT or any(character.isspace() for character in line):
+        raise ConfigError(f"{path} must be one line: TOKEN_ID:TOKEN")
     token_id, separator, secret = line.partition(":")
     if not separator or not token_id or not secret:
         raise ConfigError(f"{path} must be one line: TOKEN_ID:TOKEN")
@@ -944,37 +1170,80 @@ def save_token(path, raw):
     token_id, separator, secret = line.partition(":")
     if not separator or not token_id or not secret:
         raise ConfigError("Paste one line, TOKEN_ID:TOKEN, with no spaces.")
-    parent = path.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    # Only the dedicated token directory. Never chmod a shared parent such as /tmp.
-    if parent == TOKEN_PATH.parent and not parent.is_symlink():
-        os.chmod(parent, 0o700)
-    # 0600 at open. write_text uses 0666 masked by umask, then a later chmod.
-    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=parent)
-    temporary = Path(temporary_name)
+    dir_fd = _open_token_dir(path, create=True)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(line + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except Exception:
-        temporary.unlink(missing_ok=True)
-        raise
-    os.chmod(path, 0o600)
+        temp_name = None
+        fd = -1
+        for _ in range(16):
+            candidate = f".{path.name}.{secrets.token_hex(8)}"
+            try:
+                fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+                temp_name = candidate
+                break
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise ConfigError(
+                    f"Cannot create temporary token file: {exc.strerror or exc}"
+                ) from None
+        if temp_name is None or fd < 0:
+            raise ConfigError("Cannot create temporary token file.")
+        try:
+            # 0600 on the open fd before replace; avoids umask leaks and symlink races.
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = -1
+                handle.write(line + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except Exception as exc:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                os.unlink(temp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            if isinstance(exc, ConfigError):
+                raise
+            if isinstance(exc, OSError):
+                raise ConfigError(
+                    f"Cannot write {path}: {exc.strerror or exc}"
+                ) from None
+            raise
+        return _check_legacy_temp(dir_fd, path, remove=True)
+    finally:
+        os.close(dir_fd)
 
 
 def main(argv):
     saving = len(argv) == 2 and argv[1] == "--save-token"
+    try:
+        token_path = _resolve_token_path()
+    except ConfigError as exc:
+        if saving:
+            emit({"ok": False, "message": str(exc)})
+        else:
+            emit(error_payload(str(exc), "PlanetScale", needs_token=True))
+        return 0
     if saving:
-        path = Path(os.environ.get("PS_PLUGIN_TOKEN_FILE", TOKEN_PATH))
         raw = os.environ.pop("PS_PLUGIN_TOKEN_VALUE", "")
         try:
-            save_token(path, raw)
+            removed_legacy = save_token(token_path, raw)
         except ConfigError as exc:
             emit({"ok": False, "message": str(exc)})
             return 0
-        emit({"ok": True, "message": "Saved the service token."})
+        message = (
+            "Saved the service token and removed the legacy temporary file."
+            if removed_legacy
+            else "Saved the service token."
+        )
+        emit({"ok": True, "message": message})
         return 0
     if len(argv) not in (4, 5):
         emit(error_payload("Usage: fetch.py ORG DATABASE BRANCH [PERIOD]", "PlanetScale"))
@@ -983,13 +1252,18 @@ def main(argv):
     period = normalize_period(argv[4] if len(argv) == 5 else DEFAULT_PERIOD)
     label = database or "PlanetScale"
     if not org or not database:
+        try:
+            harden_token_storage(token_path)
+        except ConfigError as exc:
+            emit(error_payload(str(exc), label, needs_token=True))
+            return 0
         message = "Set organization and database on the plugin entry in ~/.config/omarchy/shell.json."
         emit(error_payload(message, label))
         return 0
     if not branch:
         branch = "main"
     try:
-        token = load_token(Path(os.environ.get("PS_PLUGIN_TOKEN_FILE", TOKEN_PATH)))
+        token = load_token(token_path)
     except ConfigError as exc:
         emit(error_payload(str(exc), label, needs_token=True))
         return 0
